@@ -1,0 +1,492 @@
+import Foundation
+
+/// Live connection state to `vapord`.
+public enum ConnectionState: Equatable, Hashable, Sendable {
+    case disconnected
+    case connecting
+    case connected(hasInitialSnapshot: Bool)
+    case reconnecting(attempt: Int, nextRetrySecs: Double)
+}
+
+/// High-level menu bar status indicator derived from `PoolState`.
+public enum PoolBadgeState: Equatable, Hashable, Sendable {
+    case offline
+    case healthy
+    case attention
+}
+
+/// Parsed `vapord` endpoint supporting HTTP, WebSocket, and Unix domain sockets.
+public struct DaemonEndpoint: Equatable, Hashable, Sendable {
+    public enum Kind: Equatable, Hashable, Sendable {
+        case tcp(scheme: String, host: String, port: Int?)
+        case unixSocket(path: String)
+    }
+
+    public let rawString: String
+    public let kind: Kind
+
+    public static let defaultLocal = DaemonEndpoint.parse("http://127.0.0.1:7845")!
+
+    /// Parses `http://host:port`, `https://host:port`, `ws://host:port`, `wss://host:port`, or `unix:///path`.
+    public static func parse(_ raw: String) -> DaemonEndpoint? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        if trimmed.lowercased().hasPrefix("unix://") {
+            let path = String(trimmed.dropFirst("unix://".count))
+            guard path.hasPrefix("/"), path.count > 1 else { return nil }
+            return DaemonEndpoint(rawString: trimmed, kind: .unixSocket(path: path))
+        }
+
+        guard let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              ["http", "https", "ws", "wss"].contains(scheme),
+              let host = components.host,
+              !host.isEmpty else {
+            return nil
+        }
+
+        if let port = components.port, !(1...65535).contains(port) {
+            return nil
+        }
+
+        return DaemonEndpoint(
+            rawString: trimmed,
+            kind: .tcp(scheme: scheme, host: host, port: components.port)
+        )
+    }
+
+    /// True if the endpoint targets localhost loopback (`127.0.0.1`, `localhost`, `::1`) or a local Unix socket.
+    public var isLocalLoopback: Bool {
+        switch kind {
+        case .unixSocket:
+            return true
+        case .tcp(_, let host, _):
+            let normalized = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            return normalized == "127.0.0.1" || normalized == "localhost" || normalized == "::1"
+        }
+    }
+
+    /// Unix socket path if this endpoint uses `unix:///...`, otherwise `nil`.
+    public var unixSocketPath: String? {
+        if case .unixSocket(let path) = kind {
+            return path
+        }
+        return nil
+    }
+
+    /// Derived HTTP(S) base URL (e.g. `http://127.0.0.1:7780`), or `nil` for Unix sockets.
+    public var httpBaseURL: URL? {
+        guard case .tcp(let scheme, let host, let port) = kind else { return nil }
+        var components = URLComponents()
+        components.scheme = (scheme == "https" || scheme == "wss") ? "https" : "http"
+        components.host = host
+        components.port = port
+        return components.url
+    }
+
+    /// Derived WebSocket events URL (e.g. `ws://127.0.0.1:7780/v1/events`), or `nil` for Unix sockets.
+    public var wsEventsURL: URL? {
+        guard case .tcp(let scheme, let host, let port) = kind else { return nil }
+        var components = URLComponents()
+        components.scheme = (scheme == "https" || scheme == "wss") ? "wss" : "ws"
+        components.host = host
+        components.port = port
+        components.path = "/v1/events"
+        return components.url
+    }
+}
+
+/// Pure notification intent emitted by `PoolReducer` for the macOS app shell to deliver.
+public struct NotificationIntent: Equatable, Hashable, Sendable {
+    public let identifier: String
+    public let title: String
+    public let body: String
+    public let category: String
+    public let accountId: String
+
+    public init(
+        identifier: String,
+        title: String,
+        body: String,
+        category: String,
+        accountId: String = ""
+    ) {
+        self.identifier = identifier
+        self.title = title
+        self.body = body
+        self.category = category
+        self.accountId = accountId
+    }
+}
+
+/// Cooldown and deduplication policy for user-facing notifications.
+public struct NotificationPolicy: Equatable, Sendable {
+    public static let limitHitCategory = "limit_hit"
+    public static let resetEligibleCategory = "reset_eligible"
+    public static let handoffCommittedCategory = "handoff_committed"
+
+    public static let limitHitCooldownSecs: UInt64 = 60
+    public static let resetEligibleCooldownSecs: UInt64 = 300
+    public static let handoffCommittedCooldownSecs: UInt64 = 5
+
+    public struct CooldownKey: Equatable, Hashable, Sendable {
+        public let category: String
+        public let accountId: String
+
+        public init(category: String, accountId: String) {
+            self.category = category
+            self.accountId = accountId
+        }
+    }
+
+    public private(set) var lastEmittedAt: [CooldownKey: UInt64]
+    public private(set) var seenHandoffKeys: Set<String>
+
+    public init(
+        lastEmittedAt: [CooldownKey: UInt64] = [:],
+        seenHandoffKeys: Set<String> = []
+    ) {
+        self.lastEmittedAt = lastEmittedAt
+        self.seenHandoffKeys = seenHandoffKeys
+    }
+
+    public static func cooldownSecs(for category: String) -> UInt64 {
+        switch category {
+        case limitHitCategory:
+            return limitHitCooldownSecs
+        case resetEligibleCategory:
+            return resetEligibleCooldownSecs
+        case handoffCommittedCategory:
+            return handoffCommittedCooldownSecs
+        default:
+            return 60
+        }
+    }
+
+    /// Evaluates whether a notification should fire, updating cooldown/dedupe state when allowed.
+    public mutating func evaluate(
+        event: PoolEvent,
+        hasInitialSnapshot: Bool,
+        nowSecs: UInt64,
+        accountLabel: (String) -> String
+    ) -> NotificationIntent? {
+        guard hasInitialSnapshot else { return nil }
+
+        switch event {
+        case .limitHit(_, let accountId, let provider, let reason):
+            let key = CooldownKey(category: Self.limitHitCategory, accountId: accountId)
+            guard canEmit(key: key, cooldown: Self.limitHitCooldownSecs, nowSecs: nowSecs) else {
+                return nil
+            }
+            lastEmittedAt[key] = nowSecs
+            let label = accountLabel(accountId)
+            return NotificationIntent(
+                identifier: "limit_hit:\(accountId)",
+                title: "\(provider.displayName) Limit Reached",
+                body: "\(label): \(reason)",
+                category: Self.limitHitCategory,
+                accountId: accountId
+            )
+
+        case .resetEligible(let accountId, let provider, _):
+            let key = CooldownKey(category: Self.resetEligibleCategory, accountId: accountId)
+            guard canEmit(key: key, cooldown: Self.resetEligibleCooldownSecs, nowSecs: nowSecs) else {
+                return nil
+            }
+            lastEmittedAt[key] = nowSecs
+            let label = accountLabel(accountId)
+            return NotificationIntent(
+                identifier: "reset_eligible:\(accountId)",
+                title: "\(provider.displayName) Reset Available",
+                body: "\(label) is eligible for an earned quota reset.",
+                category: Self.resetEligibleCategory,
+                accountId: accountId
+            )
+
+        case .handoffCommitted(let receipt):
+            let dedupeKey = "\(receipt.sessionId):\(receipt.swapEpoch)"
+            guard !seenHandoffKeys.contains(dedupeKey) else {
+                return nil
+            }
+            let key = CooldownKey(category: Self.handoffCommittedCategory, accountId: receipt.toAccount)
+            guard canEmit(key: key, cooldown: Self.handoffCommittedCooldownSecs, nowSecs: nowSecs) else {
+                return nil
+            }
+            seenHandoffKeys.insert(dedupeKey)
+            lastEmittedAt[key] = nowSecs
+            let fromLabel = accountLabel(receipt.fromAccount)
+            let toLabel = accountLabel(receipt.toAccount)
+            return NotificationIntent(
+                identifier: "handoff:\(receipt.sessionId):\(receipt.swapEpoch)",
+                title: "Session Rotated",
+                body: "Swapped from \(fromLabel) to \(toLabel) (\(receipt.toProvider.displayName)).",
+                category: Self.handoffCommittedCategory,
+                accountId: receipt.toAccount
+            )
+
+        case .snapshot,
+             .leaseAcquired,
+             .leaseReleased,
+             .accountUpdated,
+             .usageObserved,
+             .sessionStarted,
+             .sessionEnded,
+             .unknown:
+            return nil
+        }
+    }
+
+    private func canEmit(key: CooldownKey, cooldown: UInt64, nowSecs: UInt64) -> Bool {
+        guard let previous = lastEmittedAt[key] else {
+            return true
+        }
+        guard nowSecs >= previous else {
+            return false
+        }
+        return (nowSecs - previous) >= cooldown
+    }
+}
+
+/// Capped exponential backoff in `[1.0, 30.0]` seconds for daemon WebSocket reconnects.
+public enum ReconnectBackoff {
+    public static let minDelaySecs: Double = 1.0
+    public static let maxDelaySecs: Double = 30.0
+
+    public static func delay(forAttempt attempt: Int) -> Double {
+        if attempt <= 1 {
+            return minDelaySecs
+        }
+        // Cap exponent before computing 2^exp to avoid floating-point or integer overflow.
+        let exponent = min(attempt - 1, 10)
+        let raw = minDelaySecs * Double(1 << exponent)
+        return min(maxDelaySecs, max(minDelaySecs, raw))
+    }
+}
+
+/// Compact activity entry kept in `PoolState.recentActivity` for UI display.
+public struct ActivityEntry: Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let timestampSecs: UInt64
+    public let kind: String
+    public let summary: String
+
+    public init(id: String, timestampSecs: UInt64, kind: String, summary: String) {
+        self.id = id
+        self.timestampSecs = timestampSecs
+        self.kind = kind
+        self.summary = summary
+    }
+}
+
+/// Complete client-side projection of the `vapord` pool state.
+public struct PoolState: Equatable, Sendable {
+    public static let maxRecentActivity = 50
+
+    public var connection: ConnectionState
+    public var accounts: [AccountRecord]
+    public var leases: [Lease]
+    public var metadata: [String: String]
+    public var lastSnapshotAtSecs: UInt64?
+    public var recentActivity: [ActivityEntry]
+    public var notificationPolicy: NotificationPolicy
+
+    public init(
+        connection: ConnectionState = .disconnected,
+        accounts: [AccountRecord] = [],
+        leases: [Lease] = [],
+        metadata: [String: String] = [:],
+        lastSnapshotAtSecs: UInt64? = nil,
+        recentActivity: [ActivityEntry] = [],
+        notificationPolicy: NotificationPolicy = NotificationPolicy()
+    ) {
+        self.connection = connection
+        self.accounts = accounts
+        self.leases = leases
+        self.metadata = metadata
+        self.lastSnapshotAtSecs = lastSnapshotAtSecs
+        self.recentActivity = recentActivity
+        self.notificationPolicy = notificationPolicy
+    }
+
+    public var hasInitialSnapshot: Bool {
+        if case .connected(let hasSnapshot) = connection {
+            return hasSnapshot
+        }
+        return false
+    }
+
+    /// High-level badge state for the menu bar icon.
+    public var statusBadge: PoolBadgeState {
+        guard case .connected = connection else {
+            return .offline
+        }
+        let needsAttention = accounts.contains { account in
+            account.readiness.needsAttention || (account.usage?.earnedResetAvailable == true)
+        }
+        return needsAttention ? .attention : .healthy
+    }
+
+    public func accountLabel(for accountId: String) -> String {
+        accounts.first(where: { $0.id == accountId })?.label ?? accountId
+    }
+}
+
+/// Pure, deterministic reducer for `PoolState`.
+public enum PoolReducer {
+    public static func markConnecting(state: inout PoolState) {
+        state.connection = .connecting
+    }
+
+    public static func markConnected(state: inout PoolState) {
+        state.connection = .connected(hasInitialSnapshot: false)
+    }
+
+    public static func markDisconnected(state: inout PoolState) {
+        state.connection = .disconnected
+    }
+
+    @discardableResult
+    public static func markReconnecting(state: inout PoolState, attempt: Int) -> Double {
+        let delay = ReconnectBackoff.delay(forAttempt: attempt)
+        state.connection = .reconnecting(attempt: max(1, attempt), nextRetrySecs: delay)
+        return delay
+    }
+
+    /// Reduces a single `PoolEvent` into `state` and returns any notifications to emit.
+    public static func reduce(
+        state: inout PoolState,
+        event: PoolEvent,
+        nowSecs: UInt64
+    ) -> [NotificationIntent] {
+        switch event {
+        case .snapshot(let snapshot):
+            state.accounts = snapshot.accounts
+            state.leases = snapshot.leases
+            state.metadata = snapshot.metadata
+            state.lastSnapshotAtSecs = snapshot.generatedAtSecs
+            state.connection = .connected(hasInitialSnapshot: true)
+            // Snapshots NEVER emit notifications.
+            return []
+
+        case .leaseAcquired(let lease):
+            if let idx = state.leases.firstIndex(where: { $0.token == lease.token }) {
+                state.leases[idx] = lease
+            } else {
+                state.leases.append(lease)
+            }
+            return []
+
+        case .leaseReleased(let token, _):
+            state.leases.removeAll { $0.token == token }
+            return []
+
+        case .accountUpdated(let account):
+            if let idx = state.accounts.firstIndex(where: { $0.id == account.id }) {
+                state.accounts[idx] = account
+            } else {
+                state.accounts.append(account)
+            }
+            return []
+
+        case .usageObserved(let accountId, _, let usage):
+            if let idx = state.accounts.firstIndex(where: { $0.id == accountId }) {
+                state.accounts[idx].usage = usage
+            }
+            return []
+
+        case .sessionStarted(let sessionId, let accountId, let provider, let cwd, let startedAtSecs):
+            let label = state.accountLabel(for: accountId)
+            appendActivity(
+                to: &state,
+                entry: ActivityEntry(
+                    id: "session_started:\(sessionId):\(startedAtSecs)",
+                    timestampSecs: startedAtSecs,
+                    kind: "session_started",
+                    summary: "Started \(provider.displayName) session on \(label) in \(cwd)"
+                )
+            )
+            return []
+
+        case .sessionEnded(let sessionId, let accountId, let provider, _, let exitCode, _, let durationSecs):
+            let label = state.accountLabel(for: accountId)
+            appendActivity(
+                to: &state,
+                entry: ActivityEntry(
+                    id: "session_ended:\(sessionId):\(nowSecs)",
+                    timestampSecs: nowSecs,
+                    kind: "session_ended",
+                    summary: "Ended \(provider.displayName) session on \(label) (exit \(exitCode), \(durationSecs)s)"
+                )
+            )
+            return []
+
+        case .limitHit(let sessionId, let accountId, let provider, let reason):
+            if let idx = state.accounts.firstIndex(where: { $0.id == accountId }) {
+                if case .limited(let existingReset, _) = state.accounts[idx].readiness {
+                    state.accounts[idx].readiness = .limited(resetsAtSecs: existingReset, reason: reason)
+                } else {
+                    let resetSecs = state.accounts[idx].usage?.fiveHour?.resetsAtSecs
+                    state.accounts[idx].readiness = .limited(resetsAtSecs: resetSecs, reason: reason)
+                }
+            }
+            let label = state.accountLabel(for: accountId)
+            appendActivity(
+                to: &state,
+                entry: ActivityEntry(
+                    id: "limit_hit:\(sessionId):\(accountId):\(nowSecs)",
+                    timestampSecs: nowSecs,
+                    kind: "limit_hit",
+                    summary: "\(provider.displayName) limit hit on \(label): \(reason)"
+                )
+            )
+
+        case .handoffCommitted(let receipt):
+            let fromLabel = state.accountLabel(for: receipt.fromAccount)
+            let toLabel = state.accountLabel(for: receipt.toAccount)
+            appendActivity(
+                to: &state,
+                entry: ActivityEntry(
+                    id: "handoff:\(receipt.sessionId):\(receipt.swapEpoch)",
+                    timestampSecs: receipt.committedAtSecs,
+                    kind: "handoff_committed",
+                    summary: "Rotated \(fromLabel) → \(toLabel) (\(receipt.toProvider.displayName))"
+                )
+            )
+
+        case .resetEligible(let accountId, let provider, _):
+            let label = state.accountLabel(for: accountId)
+            appendActivity(
+                to: &state,
+                entry: ActivityEntry(
+                    id: "reset_eligible:\(accountId):\(nowSecs)",
+                    timestampSecs: nowSecs,
+                    kind: "reset_eligible",
+                    summary: "\(provider.displayName) earned reset available for \(label)"
+                )
+            )
+
+        case .unknown:
+            return []
+        }
+
+        let hasSnapshot = state.hasInitialSnapshot
+        let accountsCopy = state.accounts
+        if let intent = state.notificationPolicy.evaluate(
+            event: event,
+            hasInitialSnapshot: hasSnapshot,
+            nowSecs: nowSecs,
+            accountLabel: { id in accountsCopy.first(where: { $0.id == id })?.label ?? id }
+        ) {
+            return [intent]
+        }
+        return []
+    }
+
+    private static func appendActivity(to state: inout PoolState, entry: ActivityEntry) {
+        state.recentActivity.insert(entry, at: 0)
+        if state.recentActivity.count > PoolState.maxRecentActivity {
+            state.recentActivity.removeLast(state.recentActivity.count - PoolState.maxRecentActivity)
+        }
+    }
+}
