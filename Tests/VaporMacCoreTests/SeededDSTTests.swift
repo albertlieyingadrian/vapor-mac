@@ -48,7 +48,7 @@ final class SeededDSTTests: XCTestCase {
             var oracleSeenHandoffIds: Set<String> = []
 
             for step in 0..<stepsPerSeed {
-                let action = rng.nextInt(upperBound: 9)
+                let action = rng.nextInt(upperBound: 11)
                 let hadInitialSnapshotBefore = state.hasInitialSnapshot
 
                 switch action {
@@ -162,6 +162,44 @@ final class SeededDSTTests: XCTestCase {
                     let sample = malformedSamples[rng.nextInt(upperBound: malformedSamples.count)]
                     _ = try? decoder.decode(PoolEvent.self, from: Data(sample.utf8))
 
+                case 8: // task_updated burst (1..5 rapid updates)
+                    let burstCount = 1 + rng.nextInt(upperBound: 5)
+                    let allStates: [TaskState] = [.launching, .working, .waiting, .idle, .exited, .failed]
+                    for _ in 0..<burstCount {
+                        let taskId = "task-\(rng.nextInt(upperBound: 120))"
+                        let taskState = allStates[rng.nextInt(upperBound: allStates.count)]
+                        let task = TaskRecord(
+                            id: taskId,
+                            prompt: "prompt for \(taskId)",
+                            title: taskId,
+                            provider: rng.nextInt(upperBound: 2) == 0 ? .claude : .codex,
+                            cwd: "/Users/dev/src/vapor",
+                            project: "vapor",
+                            rexSession: "vapor",
+                            rexWindow: "w\(rng.nextInt(upperBound: 4))",
+                            rexBlock: "blk-\(taskId)",
+                            accountId: "claude:work",
+                            sessionId: "sess-\(taskId)",
+                            pid: UInt32(1000 + rng.nextInt(upperBound: 9000)),
+                            state: taskState,
+                            headline: "State \(taskState.rawValue)",
+                            createdAtSecs: nowSecs.saturatingSub(UInt64(rng.nextInt(upperBound: 300))),
+                            updatedAtSecs: nowSecs
+                        )
+                        let intents = PoolReducer.reduce(state: &state, event: .taskUpdated(task), nowSecs: nowSecs)
+                        XCTAssertTrue(intents.isEmpty, "Task updates must not emit notifications at seed=\(seed) step=\(step)")
+                        verifyTaskInvariants(tasks: state.tasks, seed: seed, step: step)
+                    }
+
+                case 9: // task_removed burst
+                    let burstCount = 1 + rng.nextInt(upperBound: 3)
+                    for _ in 0..<burstCount {
+                        let taskId = "task-\(rng.nextInt(upperBound: 120))"
+                        let intents = PoolReducer.reduce(state: &state, event: .taskRemoved(taskId: taskId), nowSecs: nowSecs)
+                        XCTAssertTrue(intents.isEmpty, "Task removals must not emit notifications at seed=\(seed) step=\(step)")
+                        verifyTaskInvariants(tasks: state.tasks, seed: seed, step: step)
+                    }
+
                 default: // clock_tick
                     let delta = UInt64(rng.nextInt(upperBound: 400))
                     nowSecs &+= delta
@@ -211,6 +249,39 @@ final class SeededDSTTests: XCTestCase {
                     "Duplicate handoff notification \(intent.identifier) at seed=\(seed) step=\(step)"
                 )
                 oracleSeenHandoffIds.insert(intent.identifier)
+            }
+        }
+    }
+
+    private func verifyTaskInvariants(tasks: [TaskRecord], seed: UInt64, step: Int) {
+        XCTAssertLessThanOrEqual(
+            tasks.count,
+            PoolState.maxTrackedTasks,
+            "Task cap exceeded at seed=\(seed) step=\(step)"
+        )
+        let ids = Set(tasks.map(\.id))
+        XCTAssertEqual(ids.count, tasks.count, "Duplicate task IDs at seed=\(seed) step=\(step)")
+
+        var seenInactive = false
+        for i in 0..<tasks.count {
+            let current = tasks[i]
+            if !current.state.isActive {
+                seenInactive = true
+            } else {
+                XCTAssertFalse(
+                    seenInactive,
+                    "Active task appeared after inactive task at seed=\(seed) step=\(step)"
+                )
+            }
+            if i > 0 {
+                let prev = tasks[i - 1]
+                if prev.state.isActive == current.state.isActive {
+                    XCTAssertGreaterThanOrEqual(
+                        prev.updatedAtSecs,
+                        current.updatedAtSecs,
+                        "Tasks not sorted by updatedAtSecs descending at seed=\(seed) step=\(step)"
+                    )
+                }
             }
         }
     }
