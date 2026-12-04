@@ -40,9 +40,7 @@ final class PoolStore {
                 nowSecs = UInt64(Date().timeIntervalSince1970)
                 startTickTimer()
                 if case .connected = state.connection {
-                    Task { [weak self] in
-                        await self?.refreshTasksAndProjects()
-                    }
+                    refreshTasksAndProjects()
                 }
             } else {
                 stopTickTimer()
@@ -68,6 +66,8 @@ final class PoolStore {
     private var wsLoopTask: Task<Void, Never>?
     private var activeSocket: URLSessionWebSocketTask?
     private var tickTask: Task<Void, Never>?
+    private var refreshTasksTask: Task<Void, Never>?
+    private var taskMutationGeneration: UInt64 = 0
     private var lastReportedBadge: PoolBadgeState = .offline
     private var inFlightCount = 0
 
@@ -101,6 +101,11 @@ final class PoolStore {
         activeSocket?.cancel(with: .goingAway, reason: nil)
         wsLoopTask = nil
         activeSocket = nil
+        refreshTasksTask?.cancel()
+        refreshTasksTask = nil
+        taskMutationGeneration &+= 1
+        state.tasks = []
+        state.projects = []
         PoolReducer.markDisconnected(state: &state)
         notifyBadgeIfNeeded()
         start()
@@ -159,13 +164,16 @@ final class PoolStore {
                             PoolReducer.markConnected(state: &state)
                             shouldFetchTasksAndProjects = true
                         }
+                        if case .taskUpdated = event {
+                            taskMutationGeneration &+= 1
+                        } else if case .taskRemoved = event {
+                            taskMutationGeneration &+= 1
+                        }
                         let now = UInt64(Date().timeIntervalSince1970)
                         let intents = PoolReducer.reduce(state: &state, event: event, nowSecs: now)
                         notifyBadgeIfNeeded()
                         if shouldFetchTasksAndProjects {
-                            Task { [weak self] in
-                                await self?.refreshTasksAndProjects()
-                            }
+                            refreshTasksAndProjects()
                         }
                         if notificationsEnabled {
                             for intent in intents {
@@ -177,9 +185,7 @@ final class PoolStore {
                     } else {
                         PoolReducer.markConnected(state: &state)
                         notifyBadgeIfNeeded()
-                        Task { [weak self] in
-                            await self?.refreshTasksAndProjects()
-                        }
+                        refreshTasksAndProjects()
                     }
                 }
             } catch {
@@ -199,15 +205,26 @@ final class PoolStore {
 
     // MARK: - Task Dispatch & Rex Focus
 
-    func refreshTasksAndProjects() async {
-        let decoder = JSONDecoder()
-        if let taskData = try? await sendRequest(method: "GET", path: "/v1/tasks"),
-           let tasks = try? decoder.decode([TaskRecord].self, from: taskData) {
-            PoolReducer.setTasks(state: &state, tasks: tasks)
-        }
-        if let projectData = try? await sendRequest(method: "GET", path: "/v1/projects"),
-           let projects = try? decoder.decode([ProjectInfo].self, from: projectData) {
-            PoolReducer.setProjects(state: &state, projects: projects)
+    func refreshTasksAndProjects() {
+        refreshTasksTask?.cancel()
+        let startGeneration = taskMutationGeneration
+        refreshTasksTask = Task { [weak self] in
+            guard let self else { return }
+            async let tasksResult: Data? = try? self.sendRequest(method: "GET", path: "/v1/tasks")
+            async let projectsResult: Data? = try? self.sendRequest(method: "GET", path: "/v1/projects")
+            let (taskData, projectData) = await (tasksResult, projectsResult)
+            guard !Task.isCancelled else { return }
+
+            let decoder = JSONDecoder()
+            if let taskData,
+               self.taskMutationGeneration == startGeneration,
+               let tasks = try? decoder.decode([TaskRecord].self, from: taskData) {
+                PoolReducer.setTasks(state: &self.state, tasks: tasks)
+            }
+            if let projectData,
+               let projects = try? decoder.decode([ProjectInfo].self, from: projectData) {
+                PoolReducer.setProjects(state: &self.state, projects: projects)
+            }
         }
     }
 
@@ -225,14 +242,13 @@ final class PoolStore {
             let body = try JSONEncoder().encode(req)
             let data = try await self.sendRequest(method: "POST", path: "/v1/dispatch", body: body)
             if let resp = try? JSONDecoder().decode(DispatchResponse.self, from: data) {
+                self.taskMutationGeneration &+= 1
                 let now = UInt64(Date().timeIntervalSince1970)
                 _ = PoolReducer.reduce(state: &self.state, event: .taskUpdated(resp.task), nowSecs: now)
             }
             self.dispatchPrompt = ""
             self.selectedTab = .tasks
-            Task { [weak store = self] in
-                await store?.refreshTasksAndProjects()
-            }
+            self.refreshTasksAndProjects()
         }
     }
 
@@ -252,6 +268,7 @@ final class PoolStore {
             let encoded = Self.encodePathSegment(id)
             let data = try await self.sendRequest(method: "DELETE", path: "/v1/tasks/\(encoded)")
             if let resp = try? JSONDecoder().decode(DismissTaskResponse.self, from: data), resp.dismissed {
+                self.taskMutationGeneration &+= 1
                 let now = UInt64(Date().timeIntervalSince1970)
                 _ = PoolReducer.reduce(state: &self.state, event: .taskRemoved(taskId: id), nowSecs: now)
             }
@@ -260,17 +277,27 @@ final class PoolStore {
 
     private static func activateRex(sessionLabel: String) {
         let scriptSource = RexFocusHelper.appleScriptCommand(sessionLabel: sessionLabel)
-        if let script = NSAppleScript(source: scriptSource) {
-            var errorInfo: NSDictionary?
-            script.executeAndReturnError(&errorInfo)
-        }
-        let rexURL = URL(fileURLWithPath: "/Applications/Rex.app")
-        if FileManager.default.fileExists(atPath: rexURL.path) {
-            let config = NSWorkspace.OpenConfiguration()
-            config.activates = true
-            NSWorkspace.shared.openApplication(at: rexURL, configuration: config)
-        } else if let running = NSWorkspace.shared.runningApplications.first(where: { $0.localizedName == "Rex" }) {
-            running.activate(options: [.activateAllWindows])
+        Task.detached(priority: .userInitiated) {
+            if let script = NSAppleScript(source: scriptSource) {
+                var errorInfo: NSDictionary?
+                script.executeAndReturnError(&errorInfo)
+            }
+            await MainActor.run {
+                let rexURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.superlogical.rex")
+                    ?? {
+                        let fallback = URL(fileURLWithPath: "/Applications/Rex.app")
+                        return FileManager.default.fileExists(atPath: fallback.path) ? fallback : nil
+                    }()
+                if let rexURL {
+                    let config = NSWorkspace.OpenConfiguration()
+                    config.activates = true
+                    NSWorkspace.shared.openApplication(at: rexURL, configuration: config)
+                } else if let running = NSWorkspace.shared.runningApplications.first(where: {
+                    $0.bundleIdentifier == "com.superlogical.rex" || $0.localizedName == "Rex"
+                }) {
+                    running.activate(options: [.activateAllWindows])
+                }
+            }
         }
     }
 

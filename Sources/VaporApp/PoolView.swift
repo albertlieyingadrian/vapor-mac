@@ -47,17 +47,14 @@ struct PoolView: View {
 
             content
         }
-        .onChange(of: store.shouldFocusPrompt) { _, shouldFocus in
-            if shouldFocus {
-                isPromptFocused = true
-                store.shouldFocusPrompt = false
-            }
+        .onChange(of: store.shouldFocusPrompt) { _, _ in
+            focusPromptIfNeeded()
+        }
+        .onChange(of: isConnected) { _, _ in
+            focusPromptIfNeeded()
         }
         .onAppear {
-            if store.shouldFocusPrompt {
-                isPromptFocused = true
-                store.shouldFocusPrompt = false
-            }
+            focusPromptIfNeeded()
         }
     }
 
@@ -118,8 +115,12 @@ struct PoolView: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
             .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 7))
-            .onSubmit {
-                submitDispatch()
+            .onKeyPress(keys: [.return]) { press in
+                if press.modifiers.contains(.command) {
+                    submitDispatch()
+                    return .handled
+                }
+                return .ignored
             }
 
             HStack(spacing: 6) {
@@ -225,6 +226,15 @@ struct PoolView: View {
 
     private var canDispatch: Bool {
         !store.isBusy && !store.dispatchPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func focusPromptIfNeeded() {
+        guard store.shouldFocusPrompt, isConnected else { return }
+        Task { @MainActor in
+            await Task.yield()
+            isPromptFocused = true
+            store.shouldFocusPrompt = false
+        }
     }
 
     private func submitDispatch() {

@@ -74,10 +74,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
 
         escapeKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, event.keyCode == 53, let popover = self.popover, popover.isShown else {
+            guard let self,
+                  event.keyCode == 53,
+                  let popover = self.popover,
+                  popover.isShown,
+                  let popoverWindow = popover.contentViewController?.view.window,
+                  event.window === popoverWindow else {
                 return event
             }
-            popover.performClose(nil)
+            if (event.window?.firstResponder as? NSTextView)?.hasMarkedText() == true {
+                return event
+            }
+            if self.store.page != .pool {
+                self.store.page = .pool
+            } else {
+                popover.performClose(nil)
+            }
             return nil
         }
     }
@@ -116,7 +128,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if !popover.isShown {
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         }
-        popover.contentViewController?.view.window?.makeKey()
+        popover.contentViewController?.view.window?.makeKeyAndOrderFront(nil)
         if focusPrompt {
             store.shouldFocusPrompt = true
         }

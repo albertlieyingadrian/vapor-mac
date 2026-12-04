@@ -534,6 +534,9 @@ public enum PoolReducer {
 
         case .taskUpdated(let task):
             if let idx = state.tasks.firstIndex(where: { $0.id == task.id }) {
+                guard task.updatedAtSecs >= state.tasks[idx].updatedAtSecs else {
+                    return []
+                }
                 state.tasks[idx] = task
             } else {
                 state.tasks.append(task)
@@ -576,6 +579,9 @@ public enum RexFocusHelper {
     /// `tell application "Rex" to show "<escaped>"`.
     public static func appleScriptCommand(sessionLabel: String) -> String {
         let escaped = sessionLabel
+            .replacingOccurrences(of: "\0", with: "")
+            .replacingOccurrences(of: "\u{2028}", with: "")
+            .replacingOccurrences(of: "\u{2029}", with: "")
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
             .replacingOccurrences(of: "\r", with: " ")

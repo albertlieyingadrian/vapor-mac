@@ -438,6 +438,40 @@ final class PoolReducerAndHelpersTests: XCTestCase {
         XCTAssertEqual(state.projects.map(\.name), ["rex", "vapor", "alpha", "zeta"])
     }
 
+    func testTaskUpdatedMonotonicityGuardRejectsStaleUpdates() {
+        var state = PoolState()
+        let newer = makeTask(id: "t1", state: .working, updatedAt: 2_000)
+        _ = PoolReducer.reduce(state: &state, event: .taskUpdated(newer), nowSecs: 2_000)
+        XCTAssertEqual(state.tasks.first?.state, .working)
+        XCTAssertEqual(state.tasks.first?.updatedAtSecs, 2_000)
+
+        // Out-of-order stale update must be ignored
+        let stale = makeTask(id: "t1", state: .launching, updatedAt: 1_999)
+        let staleIntents = PoolReducer.reduce(state: &state, event: .taskUpdated(stale), nowSecs: 2_001)
+        XCTAssertTrue(staleIntents.isEmpty)
+        XCTAssertEqual(state.tasks.first?.state, .working)
+        XCTAssertEqual(state.tasks.first?.updatedAtSecs, 2_000)
+
+        // Equal timestamp update is accepted (latest same-second state transition)
+        let sameSecond = makeTask(id: "t1", state: .waiting, updatedAt: 2_000)
+        _ = PoolReducer.reduce(state: &state, event: .taskUpdated(sameSecond), nowSecs: 2_002)
+        XCTAssertEqual(state.tasks.first?.state, .waiting)
+
+        // Strictly newer timestamp update is accepted
+        let finished = makeTask(id: "t1", state: .exited, updatedAt: 2_050)
+        _ = PoolReducer.reduce(state: &state, event: .taskUpdated(finished), nowSecs: 2_050)
+        XCTAssertEqual(state.tasks.first?.state, .exited)
+        XCTAssertEqual(state.tasks.first?.updatedAtSecs, 2_050)
+    }
+
+    func testProjectInfoIdUsesPath() {
+        let p1 = ProjectInfo(name: "app", path: "/Users/dev/work/app", activeRexSession: true)
+        let p2 = ProjectInfo(name: "app", path: "/Users/dev/personal/app", activeRexSession: false)
+        XCTAssertEqual(p1.id, "/Users/dev/work/app")
+        XCTAssertEqual(p2.id, "/Users/dev/personal/app")
+        XCTAssertNotEqual(p1.id, p2.id)
+    }
+
     func testRexFocusHelperAppleScriptEscaping() {
         XCTAssertEqual(
             RexFocusHelper.appleScriptCommand(sessionLabel: "vapor"),
@@ -450,6 +484,10 @@ final class PoolReducerAndHelpersTests: XCTestCase {
         XCTAssertEqual(
             RexFocusHelper.appleScriptCommand(sessionLabel: "line1\nline2\rline3"),
             #"tell application "Rex" to show "line1 line2 line3""#
+        )
+        XCTAssertEqual(
+            RexFocusHelper.appleScriptCommand(sessionLabel: "a\0b\u{2028}c\u{2029}d"),
+            #"tell application "Rex" to show "abcd""#
         )
     }
 }

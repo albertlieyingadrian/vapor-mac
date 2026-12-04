@@ -784,7 +784,7 @@ public struct ProjectInfo: Codable, Equatable, Hashable, Identifiable, Sendable 
     public let path: String
     public let activeRexSession: Bool
 
-    public var id: String { name }
+    public var id: String { path }
 
     enum CodingKeys: String, CodingKey {
         case name

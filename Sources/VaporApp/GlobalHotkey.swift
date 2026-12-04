@@ -4,11 +4,11 @@ import Foundation
 /// Lightweight Carbon global hotkey (`⌘⇧V`) requiring zero Accessibility permissions.
 @MainActor
 final class GlobalHotkey {
-    private static let signature: OSType = 0x5650_524B // 'VPRK'
-    private static let hotKeyID: UInt32 = 1
+    private nonisolated static let signature: OSType = 0x5650_524B // 'VPRK'
+    private nonisolated static let hotKeyID: UInt32 = 1
 
-    private var hotKeyRef: EventHotKeyRef?
-    private var eventHandlerRef: EventHandlerRef?
+    private nonisolated(unsafe) var hotKeyRef: EventHotKeyRef?
+    private nonisolated(unsafe) var eventHandlerRef: EventHandlerRef?
     private let onTrigger: @MainActor () -> Void
 
     init(
@@ -20,6 +20,15 @@ final class GlobalHotkey {
         register(keyCode: keyCode, modifiers: modifiers)
     }
 
+    deinit {
+        if let hotKeyRef {
+            UnregisterEventHotKey(hotKeyRef)
+        }
+        if let eventHandlerRef {
+            RemoveEventHandler(eventHandlerRef)
+        }
+    }
+
     private func register(keyCode: UInt32, modifiers: UInt32) {
         var eventSpec = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard),
@@ -29,8 +38,25 @@ final class GlobalHotkey {
 
         let installStatus = InstallEventHandler(
             GetApplicationEventTarget(),
-            { _, _, userData in
-                guard let userData else { return noErr }
+            { _, event, userData in
+                guard let event, let userData else {
+                    return OSStatus(eventNotHandledErr)
+                }
+                var hkID = EventHotKeyID()
+                let paramStatus = GetEventParameter(
+                    event,
+                    EventParamName(kEventParamDirectObject),
+                    EventParamType(typeEventHotKeyID),
+                    nil,
+                    MemoryLayout<EventHotKeyID>.size,
+                    nil,
+                    &hkID
+                )
+                guard paramStatus == noErr,
+                      hkID.signature == GlobalHotkey.signature,
+                      hkID.id == GlobalHotkey.hotKeyID else {
+                    return OSStatus(eventNotHandledErr)
+                }
                 let instance = Unmanaged<GlobalHotkey>.fromOpaque(userData).takeUnretainedValue()
                 MainActor.assumeIsolated {
                     instance.onTrigger()
@@ -45,7 +71,7 @@ final class GlobalHotkey {
         guard installStatus == noErr else { return }
 
         let id = EventHotKeyID(signature: Self.signature, id: Self.hotKeyID)
-        RegisterEventHotKey(
+        let registerStatus = RegisterEventHotKey(
             keyCode,
             modifiers,
             id,
@@ -53,6 +79,13 @@ final class GlobalHotkey {
             0,
             &hotKeyRef
         )
+        if registerStatus != noErr {
+            if let eventHandlerRef {
+                RemoveEventHandler(eventHandlerRef)
+                self.eventHandlerRef = nil
+            }
+            hotKeyRef = nil
+        }
     }
 
     func unregister() {

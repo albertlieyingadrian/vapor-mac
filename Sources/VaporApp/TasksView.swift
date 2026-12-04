@@ -44,75 +44,78 @@ private struct TaskRowView: View {
     @State private var isHovering = false
 
     var body: some View {
-        Button {
-            Task { await store.focusTask(task) }
-        } label: {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(stateColor)
-                        .frame(width: 7, height: 7)
+        HStack(spacing: 6) {
+            Button {
+                Task { await store.focusTask(task) }
+            } label: {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(stateColor)
+                            .frame(width: 7, height: 7)
 
-                    Text(task.title)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-
-                    Spacer(minLength: 4)
-
-                    Text(rexLocationLabel)
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-
-                    Text(DurationFormatter.formatElapsed(since: task.createdAtSecs, nowSecs: store.nowSecs))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.tertiary)
-                }
-
-                HStack(spacing: 6) {
-                    Text(task.headline.isEmpty ? task.prompt : task.headline)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-
-                    Spacer(minLength: 4)
-
-                    if let accountId = task.accountId, !accountId.isEmpty {
-                        Text(accountId)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
+                        Text(task.title)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.primary)
                             .lineLimit(1)
+
+                        Spacer(minLength: 4)
+
+                        Text(rexLocationLabel)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+
+                        Text(DurationFormatter.formatElapsed(since: task.createdAtSecs, nowSecs: store.nowSecs))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.tertiary)
                     }
 
-                    if isHovering {
-                        Button {
-                            Task { await store.dismissTask(id: task.id) }
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.caption2.weight(.semibold))
+                    HStack(spacing: 6) {
+                        Text(task.headline.isEmpty ? task.prompt : task.headline)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        Spacer(minLength: 4)
+
+                        if let accountId = task.accountId, !accountId.isEmpty {
+                            Text(accountId)
+                                .font(.caption2)
                                 .foregroundStyle(.secondary)
-                                .frame(width: 16, height: 16)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
+                                .lineLimit(1)
                         }
-                        .buttonStyle(.borderless)
-                        .help("Dismiss task")
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(isHovering ? Color.primary.opacity(0.08) : Color.secondary.opacity(0.08))
-            )
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+
+            if isHovering {
+                Button {
+                    Task { await store.dismissTask(id: task.id) }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 16, height: 16)
+                }
+                .buttonStyle(.borderless)
+                .help("Dismiss task")
+            }
         }
-        .buttonStyle(.plain)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(isHovering ? Color.primary.opacity(0.08) : Color.secondary.opacity(0.08))
+        )
         .onHover { hovering in
             isHovering = hovering
         }
