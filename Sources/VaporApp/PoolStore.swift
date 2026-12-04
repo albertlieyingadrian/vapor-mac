@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Observation
 import VaporMacCore
@@ -53,6 +54,7 @@ final class PoolStore {
     private var activeSocket: URLSessionWebSocketTask?
     private var tickTask: Task<Void, Never>?
     private var lastReportedBadge: PoolBadgeState = .offline
+    private var inFlightCount = 0
 
     var endpoint: DaemonEndpoint {
         DaemonEndpoint.parse(daemonURLString) ?? DaemonEndpoint.defaultLocal
@@ -115,8 +117,6 @@ final class PoolStore {
             let socket = session.webSocketTask(with: wsURL)
             activeSocket = socket
             socket.resume()
-            PoolReducer.markConnected(state: &state)
-            notifyBadgeIfNeeded()
 
             do {
                 while !Task.isCancelled {
@@ -134,6 +134,13 @@ final class PoolStore {
                     }
 
                     if let event = try? decoder.decode(PoolEvent.self, from: data) {
+                        if case .snapshot = event {
+                            // PoolReducer.reduce transitions to .connected(hasInitialSnapshot: true)
+                        } else if case .connected = state.connection {
+                            // Already connected; preserve hasInitialSnapshot
+                        } else {
+                            PoolReducer.markConnected(state: &state)
+                        }
                         let now = UInt64(Date().timeIntervalSince1970)
                         let intents = PoolReducer.reduce(state: &state, event: event, nowSecs: now)
                         notifyBadgeIfNeeded()
@@ -142,12 +149,19 @@ final class PoolStore {
                                 NotificationManager.shared.post(intent)
                             }
                         }
+                    } else if case .connected = state.connection {
+                        // Already connected
+                    } else {
+                        PoolReducer.markConnected(state: &state)
+                        notifyBadgeIfNeeded()
                     }
                 }
             } catch {
                 socket.cancel(with: .abnormalClosure, reason: nil)
-                activeSocket = nil
                 if Task.isCancelled { return }
+                if activeSocket === socket {
+                    activeSocket = nil
+                }
                 attempt += 1
                 let delay = PoolReducer.markReconnecting(state: &state, attempt: attempt)
                 notifyBadgeIfNeeded()
@@ -170,9 +184,16 @@ final class PoolStore {
             let encoded = Self.encodePathSegment(accountId)
             let data = try await self.sendRequest(method: "POST", path: "/v1/accounts/\(encoded)/claim-reset")
             if let resp = try? JSONDecoder().decode(ClaimResetResponse.self, from: data),
-               resp.status != "claimed",
-               let reason = resp.reason, !reason.isEmpty {
-                self.errorMessage = reason
+               !["restored", "submitted"].contains(resp.status) {
+                if let rawUrl = resp.claimUrl,
+                   let url = URL(string: rawUrl),
+                   let scheme = url.scheme?.lowercased(),
+                   ["http", "https"].contains(scheme) {
+                    NSWorkspace.shared.open(url)
+                }
+                if let reason = resp.reason, !reason.isEmpty {
+                    self.errorMessage = reason
+                }
             }
         }
     }
@@ -202,9 +223,8 @@ final class PoolStore {
 
     /// Returns active session count when `vapord` replies with `409 Conflict`, or `nil` on success.
     func removeAccount(id: String, force: Bool = false) async -> UInt32? {
-        isBusy = true
-        errorMessage = nil
-        defer { isBusy = false }
+        beginBusy()
+        defer { endBusy() }
 
         do {
             let encoded = Self.encodePathSegment(id)
@@ -233,9 +253,8 @@ final class PoolStore {
     }
 
     func addAccount(record: AccountRecord) async -> Bool {
-        isBusy = true
-        errorMessage = nil
-        defer { isBusy = false }
+        beginBusy()
+        defer { endBusy() }
 
         do {
             let body = try JSONEncoder().encode(record)
@@ -256,9 +275,8 @@ final class PoolStore {
             return
         }
 
-        isBusy = true
-        errorMessage = nil
-        defer { isBusy = false }
+        beginBusy()
+        defer { endBusy() }
 
         let vaporCLI = URL(fileURLWithPath: vapordPath)
             .deletingLastPathComponent()
@@ -285,10 +303,20 @@ final class PoolStore {
 
     // MARK: - Helpers
 
-    private func performBusyAction(_ work: @escaping () async throws -> Void) async {
+    private func beginBusy() {
+        inFlightCount += 1
         isBusy = true
         errorMessage = nil
-        defer { isBusy = false }
+    }
+
+    private func endBusy() {
+        inFlightCount = max(0, inFlightCount - 1)
+        isBusy = inFlightCount > 0
+    }
+
+    private func performBusyAction(_ work: @escaping () async throws -> Void) async {
+        beginBusy()
+        defer { endBusy() }
         do {
             try await work()
         } catch {
@@ -334,8 +362,8 @@ final class PoolStore {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = arguments
-        proc.standardOutput = Pipe()
-        proc.standardError = Pipe()
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
         do {
             try proc.run()
             proc.waitUntilExit()
@@ -350,8 +378,8 @@ final class PoolStore {
         tickTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
-                guard !Task.isCancelled else { return }
-                self?.nowSecs = UInt64(Date().timeIntervalSince1970)
+                guard let self, !Task.isCancelled else { return }
+                self.nowSecs = UInt64(Date().timeIntervalSince1970)
             }
         }
     }

@@ -13,6 +13,10 @@ struct AddAccountView: View {
         Set(store.state.accounts.map(\.id))
     }
 
+    private var isLabelEmpty: Bool {
+        label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     private var loginPlan: ProfileLoginPlan? {
         try? ProfileLoginPlan.build(
             provider: provider,
@@ -68,7 +72,8 @@ struct AddAccountView: View {
                     }
 
                     if !store.endpoint.isLocalLoopback {
-                        let cmd = "vapor pool add --provider \(plan.provider.rawValue) --label \(ProfileLoginPlan.shellSingleQuote(label.isEmpty ? plan.slug : label))"
+                        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let cmd = "vapor pool add --provider \(plan.provider.rawValue) --id \(ProfileLoginPlan.shellSingleQuote(plan.accountId)) --label \(ProfileLoginPlan.shellSingleQuote(trimmed.isEmpty ? plan.slug : trimmed))"
                         Text("Remote daemon detected. Run on the daemon host:")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -81,6 +86,7 @@ struct AddAccountView: View {
                             copyToClipboard(cmd)
                         }
                         .buttonStyle(.borderedProminent)
+                        .disabled(isLabelEmpty)
                     } else {
                         let inlineCmd = "mkdir -p \(ProfileLoginPlan.shellSingleQuote(plan.profileDir)) && \(plan.envVarName)=\(ProfileLoginPlan.shellSingleQuote(plan.profileDir)) \(plan.loginCommand)"
 
@@ -94,18 +100,20 @@ struct AddAccountView: View {
                                 }
                             }
                             .buttonStyle(.borderedProminent)
+                            .disabled(isLabelEmpty)
 
                             Button(copied ? "Copied" : "Copy Command") {
                                 copyToClipboard(inlineCmd)
                             }
                             .buttonStyle(.bordered)
+                            .disabled(isLabelEmpty)
                         }
 
                         Button("Verify & Add") {
                             Task { await verifyAndAdd(plan: plan) }
                         }
                         .buttonStyle(.bordered)
-                        .disabled(store.isBusy || label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(store.isBusy || isLabelEmpty)
                     }
                 }
 

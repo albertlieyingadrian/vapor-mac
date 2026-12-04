@@ -23,6 +23,14 @@ enum TerminalLauncher {
         try data.write(to: scriptURL, options: .atomic)
         try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
 
-        NSWorkspace.shared.open(scriptURL)
+        guard NSWorkspace.shared.open(scriptURL) else {
+            throw NSError(
+                domain: "TerminalLauncher",
+                code: 1,
+                userInfo: [
+                    NSLocalizedDescriptionKey: "Failed to open login script in Terminal (\(scriptURL.lastPathComponent))."
+                ]
+            )
+        }
     }
 }

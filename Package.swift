@@ -7,7 +7,11 @@ var products: [Product] = [
 ]
 var targets: [Target] = [
     .target(name: "VaporMacCore"),
-    .testTarget(name: "VaporMacCoreTests", dependencies: ["VaporMacCore"]),
+    .testTarget(
+        name: "VaporMacCoreTests",
+        dependencies: ["VaporMacCore"],
+        resources: [.copy("Fixtures")]
+    ),
 ]
 
 #if os(macOS)

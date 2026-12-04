@@ -395,4 +395,192 @@ final class WireContractTests: XCTestCase {
             XCTAssertEqual(roundTripped, decoded, "Round-trip mismatch at index \(index)")
         }
     }
+
+    func testCanonicalRustGoldenV1Fixture() throws {
+        struct GoldenV1Fixture: Decodable {
+            let healthResponse: HealthResponse
+            let poolSnapshot: PoolSnapshot
+            let claimResetResponse: ClaimResetResponse
+            let importAccountsResponse: ImportAccountsResponse
+            let poolEvents: [String: PoolEvent]
+
+            enum CodingKeys: String, CodingKey {
+                case healthResponse = "health_response"
+                case poolSnapshot = "pool_snapshot"
+                case claimResetResponse = "claim_reset_response"
+                case importAccountsResponse = "import_accounts_response"
+                case poolEvents = "pool_events"
+            }
+        }
+
+        let fixtureURL = try XCTUnwrap(
+            Bundle.module.url(forResource: "v1", withExtension: "json", subdirectory: "Fixtures"),
+            "Missing Fixtures/v1.json in VaporMacCoreTests bundle"
+        )
+        let data = try Data(contentsOf: fixtureURL)
+        let fixture = try decoder.decode(GoldenV1Fixture.self, from: data)
+
+        // 1. health_response
+        XCTAssertEqual(fixture.healthResponse, HealthResponse(status: "ok", version: "0.1.0"))
+
+        // 2. pool_snapshot
+        let snap = fixture.poolSnapshot
+        XCTAssertEqual(snap.generatedAtSecs, 1765000120)
+        XCTAssertEqual(snap.metadata, ["daemon": "vapord"])
+        XCTAssertEqual(snap.accounts.count, 4)
+
+        let claudeWork = snap.accounts[0]
+        XCTAssertEqual(claudeWork.id, "claude:work")
+        XCTAssertEqual(claudeWork.label, "work@example.com")
+        XCTAssertEqual(claudeWork.provider, .claude)
+        XCTAssertNil(claudeWork.pinnedHost)
+        XCTAssertEqual(claudeWork.configDir, "/Users/dev/.config/vapor/profiles/claude/work")
+        XCTAssertEqual(claudeWork.readiness, .ready)
+        XCTAssertEqual(claudeWork.activeSessions, 1)
+        XCTAssertEqual(claudeWork.activeFrontierSessions, 1)
+        XCTAssertTrue(claudeWork.supportsImages)
+        let workUsage = try XCTUnwrap(claudeWork.usage)
+        XCTAssertEqual(workUsage.observedAtSecs, 1765000100)
+        XCTAssertEqual(workUsage.fiveHour, QuotaWindow(used: 3250, resetsAtSecs: 1765014400, windowSecs: 18000))
+        XCTAssertEqual(workUsage.weekly, QuotaWindow(used: 5400, resetsAtSecs: 1765500000, windowSecs: 604800))
+        XCTAssertEqual(workUsage.groups.count, 1)
+        XCTAssertEqual(workUsage.groups[0].name, "claude-opus")
+        XCTAssertEqual(workUsage.groups[0].models, ["claude-opus-4-6", "claude-sonnet-4-6"])
+        XCTAssertEqual(workUsage.groups[0].fiveHour, QuotaWindow(used: 2500, resetsAtSecs: 1765014400, windowSecs: 18000))
+        XCTAssertEqual(workUsage.groups[0].weekly, QuotaWindow(used: 4000, resetsAtSecs: 1765500000, windowSecs: 604800))
+        XCTAssertTrue(workUsage.earnedResetAvailable)
+
+        let codexTeam = snap.accounts[1]
+        XCTAssertEqual(codexTeam.id, "codex:team")
+        XCTAssertEqual(codexTeam.label, "team@example.com")
+        XCTAssertEqual(codexTeam.provider, .codex)
+        XCTAssertNil(codexTeam.pinnedHost)
+        XCTAssertEqual(codexTeam.configDir, "/Users/dev/.codex")
+        XCTAssertEqual(codexTeam.readiness, .limited(resetsAtSecs: 1765010000, reason: "5h rate limit reached"))
+        XCTAssertEqual(codexTeam.activeSessions, 0)
+        XCTAssertEqual(codexTeam.activeFrontierSessions, 0)
+        XCTAssertTrue(codexTeam.supportsImages)
+        let codexUsage = try XCTUnwrap(codexTeam.usage)
+        XCTAssertEqual(codexUsage.observedAtSecs, 1765000050)
+        XCTAssertEqual(codexUsage.fiveHour, QuotaWindow(used: 10000, resetsAtSecs: 1765010000, windowSecs: 18000))
+        XCTAssertNil(codexUsage.weekly)
+        XCTAssertTrue(codexUsage.groups.isEmpty)
+        XCTAssertFalse(codexUsage.earnedResetAvailable)
+
+        let claudePersonal = snap.accounts[2]
+        XCTAssertEqual(claudePersonal.id, "claude:personal")
+        XCTAssertEqual(claudePersonal.label, "personal@example.com")
+        XCTAssertEqual(claudePersonal.provider, .claude)
+        XCTAssertNil(claudePersonal.pinnedHost)
+        XCTAssertEqual(claudePersonal.configDir, "/Users/dev/.claude")
+        XCTAssertEqual(claudePersonal.readiness, .held(reason: "held by operator"))
+        XCTAssertNil(claudePersonal.usage)
+        XCTAssertEqual(claudePersonal.activeSessions, 0)
+        XCTAssertEqual(claudePersonal.activeFrontierSessions, 0)
+        XCTAssertTrue(claudePersonal.supportsImages)
+
+        let antigravityLocal = snap.accounts[3]
+        XCTAssertEqual(antigravityLocal.id, "antigravity:local")
+        XCTAssertEqual(antigravityLocal.label, "Antigravity (local)")
+        XCTAssertEqual(antigravityLocal.provider, .antigravity)
+        XCTAssertEqual(antigravityLocal.pinnedHost, "macbook-pro")
+        XCTAssertEqual(antigravityLocal.configDir, "/Users/dev/.gemini/antigravity-cli")
+        XCTAssertEqual(antigravityLocal.readiness, .signedOut)
+        XCTAssertNil(antigravityLocal.usage)
+        XCTAssertEqual(antigravityLocal.activeSessions, 0)
+        XCTAssertEqual(antigravityLocal.activeFrontierSessions, 0)
+        XCTAssertFalse(antigravityLocal.supportsImages)
+
+        XCTAssertEqual(snap.leases.count, 1)
+        let lease = snap.leases[0]
+        XCTAssertEqual(lease.token, 7)
+        XCTAssertEqual(lease.sessionId, "sess-01")
+        XCTAssertEqual(lease.hostId, "macbook-pro")
+        XCTAssertEqual(lease.accountId, "claude:work")
+        XCTAssertEqual(lease.provider, .claude)
+        XCTAssertEqual(lease.tier, .frontier)
+        XCTAssertEqual(lease.acquiredAtSecs, 1765000000)
+        XCTAssertEqual(lease.expiresAtSecs, 1765000300)
+
+        // 3. claim_reset_response
+        let claim = fixture.claimResetResponse
+        XCTAssertEqual(claim.accountId, "codex:team")
+        XCTAssertEqual(claim.provider, .codex)
+        XCTAssertEqual(claim.status, "restored")
+        XCTAssertEqual(claim.reason, "redeemed earned reset credit")
+        XCTAssertNil(claim.claimUrl)
+        XCTAssertEqual(claim.source, "native:codex")
+
+        // 4. import_accounts_response
+        let imported = fixture.importAccountsResponse
+        XCTAssertEqual(imported.imported, [claudeWork])
+        XCTAssertEqual(imported.skipped, ["claude:personal"])
+
+        // 5. All 10 pool_events entries
+        XCTAssertEqual(fixture.poolEvents.count, 10)
+
+        XCTAssertEqual(fixture.poolEvents["account_updated"], .accountUpdated(claudePersonal))
+        XCTAssertEqual(
+            fixture.poolEvents["handoff_committed"],
+            .handoffCommitted(
+                HandoffReceipt(
+                    sessionId: "sess-01",
+                    swapEpoch: 1,
+                    fromAccount: "codex:team",
+                    toAccount: "claude:work",
+                    toProvider: .claude,
+                    committedAtSecs: 1765000115
+                )
+            )
+        )
+        XCTAssertEqual(fixture.poolEvents["lease_acquired"], .leaseAcquired(lease))
+        XCTAssertEqual(
+            fixture.poolEvents["lease_released"],
+            .leaseReleased(token: 7, sessionId: "sess-01")
+        )
+        XCTAssertEqual(
+            fixture.poolEvents["limit_hit"],
+            .limitHit(
+                sessionId: "sess-01",
+                accountId: "codex:team",
+                provider: .codex,
+                reason: "5h rate limit reached"
+            )
+        )
+        XCTAssertEqual(
+            fixture.poolEvents["reset_eligible"],
+            .resetEligible(
+                accountId: "claude:work",
+                provider: .claude,
+                claimUrl: "https://claude.ai/settings/usage"
+            )
+        )
+        XCTAssertEqual(
+            fixture.poolEvents["session_ended"],
+            .sessionEnded(
+                sessionId: "sess-01",
+                accountId: "claude:work",
+                provider: .claude,
+                cwd: "/Users/dev/src/vapor",
+                exitCode: 0,
+                transcriptPath: "/Users/dev/.claude/projects/vapor/sess-01.jsonl",
+                durationSecs: 120
+            )
+        )
+        XCTAssertEqual(
+            fixture.poolEvents["session_started"],
+            .sessionStarted(
+                sessionId: "sess-01",
+                accountId: "claude:work",
+                provider: .claude,
+                cwd: "/Users/dev/src/vapor",
+                startedAtSecs: 1765000000
+            )
+        )
+        XCTAssertEqual(fixture.poolEvents["snapshot"], .snapshot(snap))
+        XCTAssertEqual(
+            fixture.poolEvents["usage_observed"],
+            .usageObserved(accountId: "claude:work", provider: .claude, usage: workUsage)
+        )
+    }
 }

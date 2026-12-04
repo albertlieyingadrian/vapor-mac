@@ -16,7 +16,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         app.setActivationPolicy(.accessory)
         let delegate = AppDelegate()
         app.delegate = delegate
-        app.run()
+        withExtendedLifetime(delegate) {
+            app.run()
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -50,6 +52,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 store: store,
                 canCheckForUpdates: updaterController != nil,
                 onCheckForUpdates: { [weak self] in
+                    NSApplication.shared.activate(ignoringOtherApps: true)
                     self?.updaterController?.checkForUpdates(nil)
                 },
                 onQuit: {

@@ -149,6 +149,7 @@ struct SettingsView: View {
     }
 
     private func updateLaunchAtLogin(_ enabled: Bool) {
+        guard enabled != (SMAppService.mainApp.status == .enabled) else { return }
         do {
             if enabled {
                 try SMAppService.mainApp.register()
@@ -163,6 +164,7 @@ struct SettingsView: View {
     }
 
     private func updateNotifications(_ enabled: Bool) async {
+        guard enabled != store.notificationsEnabled else { return }
         if enabled {
             let granted = await NotificationManager.shared.requestAuthorization()
             store.notificationsEnabled = granted
