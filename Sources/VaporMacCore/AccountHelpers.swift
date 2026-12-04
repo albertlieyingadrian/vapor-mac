@@ -1,0 +1,246 @@
+import Foundation
+
+/// Safe, deterministic account slug generator (`[a-z0-9-]`, max 32 chars, collision-deduped).
+public enum AccountSlug {
+    public static let maxLength = 32
+    public static let fallbackSlug = "account"
+
+    /// Converts an arbitrary label (e.g., email or display name) into a safe `[a-z0-9-]` slug
+    /// of at most 32 characters, deduplicating against `existingIds` with `-2`, `-3`, etc.
+    public static func slugify(_ label: String, existingIds: Set<String> = []) -> String {
+        let base = sanitize(label)
+        if !existingIds.contains(base) {
+            return base
+        }
+
+        var suffix = 2
+        while true {
+            let suffixStr = "-\(suffix)"
+            let allowedBaseLen = max(1, maxLength - suffixStr.count)
+            var prefix = String(base.prefix(allowedBaseLen))
+            while prefix.hasSuffix("-") {
+                prefix.removeLast()
+            }
+            if prefix.isEmpty {
+                prefix = String(fallbackSlug.prefix(allowedBaseLen))
+            }
+            let candidate = prefix + suffixStr
+            if !existingIds.contains(candidate) {
+                return candidate
+            }
+            suffix += 1
+        }
+    }
+
+    private static func sanitize(_ raw: String) -> String {
+        let lower = raw.lowercased()
+        var out = ""
+        out.reserveCapacity(min(lower.count, maxLength))
+        var lastWasDash = false
+
+        for scalar in lower.unicodeScalars {
+            let isAsciiLower = scalar.value >= 97 && scalar.value <= 122
+            let isAsciiDigit = scalar.value >= 48 && scalar.value <= 57
+            if isAsciiLower || isAsciiDigit {
+                out.unicodeScalars.append(scalar)
+                lastWasDash = false
+            } else if !out.isEmpty && !lastWasDash {
+                out.append("-")
+                lastWasDash = true
+            }
+        }
+
+        while out.hasSuffix("-") {
+            out.removeLast()
+        }
+
+        if out.count > maxLength {
+            out = String(out.prefix(maxLength))
+            while out.hasSuffix("-") {
+                out.removeLast()
+            }
+        }
+
+        return out.isEmpty ? fallbackSlug : out
+    }
+}
+
+/// Errors produced when building an isolated terminal login plan.
+public enum ProfileLoginError: Error, Equatable, LocalizedError, Sendable {
+    case unsupportedProvider(ProviderKind)
+
+    public var errorDescription: String? {
+        switch self {
+        case .unsupportedProvider(.antigravity):
+            return "Antigravity uses a single local login per host and does not support isolated multi-profile login. Sign in directly with the Antigravity CLI."
+        case .unsupportedProvider(let provider):
+            return "Provider '\(provider.rawValue)' does not support isolated terminal profile login."
+        }
+    }
+}
+
+/// Isolated profile directory and one-shot zsh login script for adding a Claude or Codex account.
+public struct ProfileLoginPlan: Equatable, Hashable, Sendable {
+    public let provider: ProviderKind
+    public let slug: String
+    public let accountId: String
+    public let profileDir: String
+    public let envVarName: String
+    public let loginCommand: String
+    public let scriptContents: String
+
+    public init(
+        provider: ProviderKind,
+        slug: String,
+        accountId: String,
+        profileDir: String,
+        envVarName: String,
+        loginCommand: String,
+        scriptContents: String
+    ) {
+        self.provider = provider
+        self.slug = slug
+        self.accountId = accountId
+        self.profileDir = profileDir
+        self.envVarName = envVarName
+        self.loginCommand = loginCommand
+        self.scriptContents = scriptContents
+    }
+
+    /// Builds an isolated profile login plan for Claude or Codex.
+    /// Rejects Antigravity and unknown providers with `ProfileLoginError.unsupportedProvider`.
+    public static func build(
+        provider: ProviderKind,
+        label: String,
+        homeDirectory: String,
+        existingIds: Set<String> = []
+    ) throws -> ProfileLoginPlan {
+        let envVarName: String
+        let loginCommand: String
+        switch provider {
+        case .claude:
+            envVarName = "CLAUDE_CONFIG_DIR"
+            loginCommand = "claude login"
+        case .codex:
+            envVarName = "CODEX_HOME"
+            loginCommand = "codex login"
+        case .antigravity, .unknown:
+            throw ProfileLoginError.unsupportedProvider(provider)
+        }
+
+        // Normalize existingIds so both bare slugs and "<provider>:<slug>" forms prevent collisions.
+        let prefix = "\(provider.rawValue):"
+        var existingSlugs = Set<String>()
+        for id in existingIds {
+            if id.hasPrefix(prefix) {
+                existingSlugs.insert(String(id.dropFirst(prefix.count)))
+            } else {
+                existingSlugs.insert(id)
+            }
+        }
+
+        let slug = AccountSlug.slugify(label, existingIds: existingSlugs)
+        let normalizedHome = homeDirectory.hasSuffix("/")
+            ? String(homeDirectory.dropLast())
+            : homeDirectory
+        let profileDir = "\(normalizedHome)/.config/vapor/profiles/\(provider.rawValue)/\(slug)"
+        let quotedDir = shellSingleQuote(profileDir)
+
+        let script = """
+        #!/bin/zsh -l
+        trap 'rm -f "$0"' EXIT
+        mkdir -p \(quotedDir)
+        export \(envVarName)=\(quotedDir)
+        \(loginCommand)
+        """
+
+        return ProfileLoginPlan(
+            provider: provider,
+            slug: slug,
+            accountId: "\(provider.rawValue):\(slug)",
+            profileDir: profileDir,
+            envVarName: envVarName,
+            loginCommand: loginCommand,
+            scriptContents: script + "\n"
+        )
+    }
+
+    /// Escapes a string safely for single-quoted zsh/sh literals.
+    public static func shellSingleQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+}
+
+/// Fixed-path local `vapord` discovery and macOS App Translocation / DMG mount detection.
+public enum LocalDaemonDiscovery {
+    /// Ordered fixed candidate paths for a locally installed `vapord` binary.
+    public static func candidatePaths(homeDirectory: String) -> [String] {
+        let normalizedHome = homeDirectory.hasSuffix("/")
+            ? String(homeDirectory.dropLast())
+            : homeDirectory
+        return [
+            "\(normalizedHome)/.local/bin/vapord",
+            "/opt/homebrew/bin/vapord",
+            "/usr/local/bin/vapord",
+        ]
+    }
+
+    /// Returns the first executable candidate path, or `nil` if none exist.
+    public static func findExecutable(
+        homeDirectory: String,
+        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
+    ) -> String? {
+        candidatePaths(homeDirectory: homeDirectory).first(where: isExecutable)
+    }
+
+    /// Detects whether the app bundle is running from a mounted DMG (`/Volumes/...`)
+    /// or macOS Gatekeeper App Translocation (`/AppTranslocation/...`).
+    public static func isTranslocatedOrDMG(bundlePath: String) -> Bool {
+        if bundlePath.hasPrefix("/Volumes/") {
+            return true
+        }
+        if bundlePath.contains("/AppTranslocation/") {
+            return true
+        }
+        return false
+    }
+}
+
+/// Human-readable reset countdown formatting.
+public enum DurationFormatter {
+    /// Formats the remaining time until `resetsAtSecs` relative to `nowSecs`.
+    public static func formatResetCountdown(resetsAtSecs: UInt64, nowSecs: UInt64) -> String {
+        guard resetsAtSecs > nowSecs else {
+            return "now"
+        }
+        return formatRemaining(seconds: resetsAtSecs - nowSecs)
+    }
+
+    /// Formats a positive duration in seconds (e.g. `"2h 14m"`, `"45m"`, `"<1m"`, `"now"`).
+    public static func formatRemaining(seconds: UInt64) -> String {
+        if seconds == 0 {
+            return "now"
+        }
+        if seconds < 60 {
+            return "<1m"
+        }
+        let totalMinutes = seconds / 60
+        if totalMinutes < 60 {
+            return "\(totalMinutes)m"
+        }
+        let totalHours = totalMinutes / 60
+        let remainingMinutes = totalMinutes % 60
+        if totalHours < 24 {
+            if remainingMinutes == 0 {
+                return "\(totalHours)h"
+            }
+            return "\(totalHours)h \(remainingMinutes)m"
+        }
+        let days = totalHours / 24
+        let remainingHours = totalHours % 24
+        if remainingHours == 0 {
+            return "\(days)d"
+        }
+        return "\(days)d \(remainingHours)h"
+    }
+}

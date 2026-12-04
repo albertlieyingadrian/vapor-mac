@@ -1,0 +1,251 @@
+import Foundation
+import XCTest
+@testable import VaporMacCore
+
+/// Deterministic SplitMix64 PRNG for reproducible simulation testing.
+private struct SeededRNG {
+    private var state: UInt64
+
+    init(seed: UInt64) {
+        self.state = seed &+ 0x9E37_79B9_7F4A_7C15
+    }
+
+    mutating func nextUInt64() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        return z ^ (z >> 31)
+    }
+
+    mutating func nextInt(upperBound: Int) -> Int {
+        Int(nextUInt64() % UInt64(upperBound))
+    }
+}
+
+final class SeededDSTTests: XCTestCase {
+    private let accountPool: [(String, ProviderKind)] = [
+        ("claude:work", .claude),
+        ("claude:personal", .claude),
+        ("codex:team", .codex),
+        ("antigravity:local", .antigravity),
+    ]
+
+    func testPoolReducerSeededDST500Seeds() {
+        let seedCount = 500
+        let stepsPerSeed = 50
+        let decoder = JSONDecoder()
+
+        for seed in 1...UInt64(seedCount) {
+            var rng = SeededRNG(seed: seed)
+            var state = PoolState()
+            var nowSecs: UInt64 = 1_765_000_000
+            var reconnectAttempt = 0
+
+            // Independent oracle tracking per-(category, accountId) last emission timestamps
+            // and seen handoff identifiers.
+            var oracleLastEmit: [NotificationPolicy.CooldownKey: UInt64] = [:]
+            var oracleSeenHandoffIds: Set<String> = []
+
+            for step in 0..<stepsPerSeed {
+                let action = rng.nextInt(upperBound: 9)
+                let hadInitialSnapshotBefore = state.hasInitialSnapshot
+
+                switch action {
+                case 0: // connect
+                    PoolReducer.markConnected(state: &state)
+                    reconnectAttempt = 0
+                    XCTAssertFalse(state.hasInitialSnapshot, "seed=\(seed) step=\(step)")
+
+                case 1: // disconnect + reconnect backoff
+                    reconnectAttempt += 1
+                    let delay = PoolReducer.markReconnecting(state: &state, attempt: reconnectAttempt)
+                    XCTAssertGreaterThanOrEqual(
+                        delay,
+                        ReconnectBackoff.minDelaySecs,
+                        "Backoff below 1.0s at seed=\(seed) step=\(step)"
+                    )
+                    XCTAssertLessThanOrEqual(
+                        delay,
+                        ReconnectBackoff.maxDelaySecs,
+                        "Backoff above 30.0s at seed=\(seed) step=\(step)"
+                    )
+                    XCTAssertEqual(state.statusBadge, .offline, "seed=\(seed) step=\(step)")
+
+                case 2, 3: // snapshot or lag_snapshot
+                    let generatedAt = action == 2 ? nowSecs : nowSecs.saturatingSub(UInt64(rng.nextInt(upperBound: 120)))
+                    let snapshot = makeRandomSnapshot(rng: &rng, generatedAt: generatedAt)
+                    let intents = PoolReducer.reduce(state: &state, event: .snapshot(snapshot), nowSecs: nowSecs)
+                    XCTAssertTrue(
+                        intents.isEmpty,
+                        "Invariant 1 violated: snapshot emitted notifications at seed=\(seed) step=\(step)"
+                    )
+                    XCTAssertTrue(state.hasInitialSnapshot, "seed=\(seed) step=\(step)")
+
+                case 4: // limit_hit_burst (1..4 rapid events)
+                    let burstCount = 1 + rng.nextInt(upperBound: 4)
+                    for b in 0..<burstCount {
+                        let (accId, provider) = accountPool[rng.nextInt(upperBound: accountPool.count)]
+                        let ev = PoolEvent.limitHit(
+                            sessionId: "s-\(step)-\(b)",
+                            accountId: accId,
+                            provider: provider,
+                            reason: "5h rate limit"
+                        )
+                        let intents = PoolReducer.reduce(state: &state, event: ev, nowSecs: nowSecs)
+                        verifyNotificationInvariants(
+                            intents: intents,
+                            hadInitialSnapshotBefore: hadInitialSnapshotBefore,
+                            nowSecs: nowSecs,
+                            oracleLastEmit: &oracleLastEmit,
+                            oracleSeenHandoffIds: &oracleSeenHandoffIds,
+                            seed: seed,
+                            step: step
+                        )
+                    }
+
+                case 5: // reset_eligible
+                    let (accId, provider) = accountPool[rng.nextInt(upperBound: accountPool.count)]
+                    let ev = PoolEvent.resetEligible(
+                        accountId: accId,
+                        provider: provider,
+                        claimUrl: "https://example.com/claim"
+                    )
+                    let intents = PoolReducer.reduce(state: &state, event: ev, nowSecs: nowSecs)
+                    verifyNotificationInvariants(
+                        intents: intents,
+                        hadInitialSnapshotBefore: hadInitialSnapshotBefore,
+                        nowSecs: nowSecs,
+                        oracleLastEmit: &oracleLastEmit,
+                        oracleSeenHandoffIds: &oracleSeenHandoffIds,
+                        seed: seed,
+                        step: step
+                    )
+
+                case 6: // handoff_committed (intentionally small session/epoch space to trigger dupes)
+                    let (fromAcc, _) = accountPool[rng.nextInt(upperBound: accountPool.count)]
+                    let (toAcc, toProv) = accountPool[rng.nextInt(upperBound: accountPool.count)]
+                    let receipt = HandoffReceipt(
+                        sessionId: "sess-\(rng.nextInt(upperBound: 4))",
+                        swapEpoch: UInt64(rng.nextInt(upperBound: 3)),
+                        fromAccount: fromAcc,
+                        toAccount: toAcc,
+                        toProvider: toProv,
+                        committedAtSecs: nowSecs
+                    )
+                    let intents = PoolReducer.reduce(
+                        state: &state,
+                        event: .handoffCommitted(receipt),
+                        nowSecs: nowSecs
+                    )
+                    verifyNotificationInvariants(
+                        intents: intents,
+                        hadInitialSnapshotBefore: hadInitialSnapshotBefore,
+                        nowSecs: nowSecs,
+                        oracleLastEmit: &oracleLastEmit,
+                        oracleSeenHandoffIds: &oracleSeenHandoffIds,
+                        seed: seed,
+                        step: step
+                    )
+
+                case 7: // unknown_event + malformed JSON resilience
+                    let unknownType = "future_event_\(rng.nextInt(upperBound: 100))"
+                    let unknownJson = "{\"type\":\"\(unknownType)\",\"extra\":\(rng.nextInt(upperBound: 1000))}"
+                    let decodedUnknown = try? decoder.decode(PoolEvent.self, from: Data(unknownJson.utf8))
+                    XCTAssertEqual(decodedUnknown, .unknown(unknownType), "seed=\(seed) step=\(step)")
+                    if let decodedUnknown {
+                        let intents = PoolReducer.reduce(state: &state, event: decodedUnknown, nowSecs: nowSecs)
+                        XCTAssertTrue(intents.isEmpty, "seed=\(seed) step=\(step)")
+                    }
+                    // Also feed completely malformed JSON to ensure decoder throws cleanly and never crashes.
+                    let malformedSamples = ["{", "{\"type\":123}", "null", "[]", "{\"missing_type\":true}"]
+                    let sample = malformedSamples[rng.nextInt(upperBound: malformedSamples.count)]
+                    _ = try? decoder.decode(PoolEvent.self, from: Data(sample.utf8))
+
+                default: // clock_tick
+                    let delta = UInt64(rng.nextInt(upperBound: 400))
+                    nowSecs &+= delta
+                }
+            }
+        }
+    }
+
+    private func verifyNotificationInvariants(
+        intents: [NotificationIntent],
+        hadInitialSnapshotBefore: Bool,
+        nowSecs: UInt64,
+        oracleLastEmit: inout [NotificationPolicy.CooldownKey: UInt64],
+        oracleSeenHandoffIds: inout Set<String>,
+        seed: UInt64,
+        step: Int
+    ) {
+        if !hadInitialSnapshotBefore {
+            XCTAssertTrue(
+                intents.isEmpty,
+                "Invariant 1 violated: emitted notification before initial snapshot at seed=\(seed) step=\(step)"
+            )
+            return
+        }
+
+        for intent in intents {
+            let key = NotificationPolicy.CooldownKey(category: intent.category, accountId: intent.accountId)
+            let requiredCooldown = NotificationPolicy.cooldownSecs(for: intent.category)
+
+            if let last = oracleLastEmit[key] {
+                XCTAssertGreaterThanOrEqual(
+                    nowSecs,
+                    last,
+                    "Clock regression at seed=\(seed) step=\(step)"
+                )
+                XCTAssertGreaterThanOrEqual(
+                    nowSecs - last,
+                    requiredCooldown,
+                    "Invariant 2 violated: cooldown for (\(intent.category), \(intent.accountId)) violated at seed=\(seed) step=\(step) (delta=\(nowSecs - last) < \(requiredCooldown))"
+                )
+            }
+            oracleLastEmit[key] = nowSecs
+
+            if intent.category == NotificationPolicy.handoffCommittedCategory {
+                XCTAssertFalse(
+                    oracleSeenHandoffIds.contains(intent.identifier),
+                    "Duplicate handoff notification \(intent.identifier) at seed=\(seed) step=\(step)"
+                )
+                oracleSeenHandoffIds.insert(intent.identifier)
+            }
+        }
+    }
+
+    private func makeRandomSnapshot(rng: inout SeededRNG, generatedAt: UInt64) -> PoolSnapshot {
+        let accounts = accountPool.map { (id, provider) -> AccountRecord in
+            let readiness: AccountReadiness
+            switch rng.nextInt(upperBound: 4) {
+            case 0: readiness = .ready
+            case 1: readiness = .limited(resetsAtSecs: generatedAt + 3600, reason: "5h")
+            case 2: readiness = .held(reason: "manual")
+            default: readiness = .signedOut
+            }
+            return AccountRecord(
+                id: id,
+                label: id,
+                provider: provider,
+                readiness: readiness,
+                usage: UsageSnapshot(
+                    observedAtSecs: generatedAt,
+                    fiveHour: QuotaWindow(
+                        used: UInt16(rng.nextInt(upperBound: 10_001)),
+                        resetsAtSecs: generatedAt + 18_000,
+                        windowSecs: 18_000
+                    ),
+                    earnedResetAvailable: rng.nextInt(upperBound: 4) == 0
+                )
+            )
+        }
+        return PoolSnapshot(generatedAtSecs: generatedAt, accounts: accounts)
+    }
+}
+
+private extension UInt64 {
+    func saturatingSub(_ rhs: UInt64) -> UInt64 {
+        self > rhs ? self - rhs : 0
+    }
+}

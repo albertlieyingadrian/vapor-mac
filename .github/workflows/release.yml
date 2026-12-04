@@ -1,0 +1,62 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Plan release metadata
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      build_number: ${{ steps.meta.outputs.build_number }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Read VaporMacVersion
+        id: meta
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          MODELS="Sources/VaporMacCore/Models.swift"
+          VERSION="$(sed -nE 's/^[[:space:]]*public static let current = "([^"]+)"/\1/p' "$MODELS" | head -n 1)"
+          BUILD_NUMBER="$(sed -nE 's/^[[:space:]]*public static let buildNumber = "([^"]+)"/\1/p' "$MODELS" | head -n 1)"
+          if [[ -z "$VERSION" || -z "$BUILD_NUMBER" ]]; then
+            echo "error: could not parse VaporMacVersion from $MODELS" >&2
+            exit 1
+          fi
+          if [[ "$REF_TYPE" == "tag" && "$REF_NAME" != "v$VERSION" ]]; then
+            echo "error: tag $REF_NAME does not match VaporMacVersion.current ($VERSION)" >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "build_number=$BUILD_NUMBER" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: plan
+    permissions:
+      contents: write
+    uses: hraness/.github/.github/workflows/macos-swiftpm-release.yml@main
+    with:
+      app_name: Vapor
+      bundle_script: scripts/bundle-app.sh
+      version: ${{ needs.plan.outputs.version }}
+      build_number: ${{ needs.plan.outputs.build_number }}
+      create_dmg: true
+      enable_sparkle: true
+    secrets: inherit

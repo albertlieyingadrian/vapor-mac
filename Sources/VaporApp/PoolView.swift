@@ -1,0 +1,369 @@
+import AppKit
+import SwiftUI
+import VaporMacCore
+
+struct PoolView: View {
+    let store: PoolStore
+    @State private var pendingForceRemove: (id: String, activeSessions: UInt32)?
+    @State private var copiedInstall = false
+
+    private static let installCommand = "curl -fsSL https://raw.githubusercontent.com/hraness/vapor/main/scripts/install.sh | sh"
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            Divider()
+
+            if LocalDaemonDiscovery.isTranslocatedOrDMG(bundlePath: Bundle.main.bundlePath) {
+                banner(
+                    icon: "exclamationmark.triangle.fill",
+                    tint: .orange,
+                    text: "Move Vapor.app to /Applications to enable updates and Launch at Login."
+                )
+            }
+
+            if let error = store.errorMessage {
+                banner(icon: "xmark.circle.fill", tint: .red, text: error) {
+                    store.errorMessage = nil
+                }
+            }
+
+            if let count = store.lastImportedCount {
+                banner(
+                    icon: "checkmark.circle.fill",
+                    tint: .green,
+                    text: count == 0 ? "No new local accounts found." : "Imported \(count) local account\(count == 1 ? "" : "s")."
+                ) {
+                    store.lastImportedCount = nil
+                }
+            }
+
+            content
+        }
+    }
+
+    private var header: some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(statusDotColor)
+                .frame(width: 8, height: 8)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Vapor")
+                    .font(.headline)
+                Text(connectionSubtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button {
+                Task { await store.probeNow() }
+            } label: {
+                Image(systemName: "arrow.clockwise")
+            }
+            .buttonStyle(.borderless)
+            .help("Probe account usage now")
+            .disabled(!isConnected || store.isBusy)
+
+            Button {
+                store.page = .addAccount
+            } label: {
+                Image(systemName: "plus")
+            }
+            .buttonStyle(.borderless)
+            .help("Add account")
+            .disabled(!isConnected)
+
+            Button {
+                store.page = .settings
+            } label: {
+                Image(systemName: "gearshape")
+            }
+            .buttonStyle(.borderless)
+            .help("Settings")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if !isConnected {
+            disconnectedCard
+        } else if store.state.accounts.isEmpty {
+            emptyPoolCard
+        } else {
+            ScrollView {
+                LazyVStack(spacing: 8) {
+                    ForEach(store.state.accounts) { account in
+                        accountRow(account)
+                    }
+                }
+                .padding(12)
+            }
+        }
+    }
+
+    private var disconnectedCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("vapord is not connected", systemImage: "bolt.horizontal.circle")
+                .font(.subheadline.weight(.semibold))
+
+            if store.endpoint.isLocalLoopback {
+                if store.localDaemonPath != nil {
+                    Text("Local vapord is installed but not responding at \(store.endpoint.rawString).")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    HStack {
+                        Button("Start Daemon") {
+                            Task { await store.startLocalDaemon() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(store.isBusy)
+
+                        Button("Retry") {
+                            store.reconnect()
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                } else {
+                    Text("Install vapor & vapord locally to manage your account pool.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(Self.installCommand)
+                        .font(.system(.caption2, design: .monospaced))
+                        .padding(6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 6))
+                    HStack {
+                        Button(copiedInstall ? "Copied" : "Copy Install Command") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(Self.installCommand, forType: .string)
+                            copiedInstall = true
+                        }
+                        .buttonStyle(.borderedProminent)
+
+                        Button("Recheck") {
+                            store.reconnect()
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+            } else {
+                Text("Remote daemon: \(store.endpoint.rawString)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button("Reconnect") {
+                    store.reconnect()
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var emptyPoolCard: some View {
+        VStack(spacing: 10) {
+            Text("No accounts in pool")
+                .font(.subheadline.weight(.semibold))
+            Text("Import existing local CLI logins or sign in to a new isolated profile.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            HStack {
+                Button("Import Local Accounts") {
+                    Task { await store.importLocalAccounts() }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(store.isBusy)
+
+                Button("Add Account") {
+                    store.page = .addAccount
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity)
+    }
+
+    private func accountRow(_ account: AccountRecord) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(providerShortName(account.provider))
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(.secondary.opacity(0.18), in: RoundedRectangle(cornerRadius: 4))
+
+                Text(account.label)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+
+                Spacer()
+
+                readinessPill(account.readiness)
+
+                Menu {
+                    if account.readiness.isHeld {
+                        Button("Unhold") {
+                            Task { await store.unholdAccount(id: account.id) }
+                        }
+                    } else {
+                        Button("Hold") {
+                            Task { await store.holdAccount(id: account.id) }
+                        }
+                    }
+                    Divider()
+                    Button("Remove", role: .destructive) {
+                        Task {
+                            if let active = await store.removeAccount(id: account.id, force: false) {
+                                pendingForceRemove = (account.id, active)
+                            }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .frame(width: 20, height: 20)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+            }
+
+            if let usage = account.usage {
+                if let fiveHour = usage.fiveHour {
+                    quotaBar(title: "5h", window: fiveHour)
+                }
+                if let weekly = usage.weekly {
+                    quotaBar(title: "7d", window: weekly)
+                }
+            }
+
+            HStack(spacing: 8) {
+                if account.activeSessions > 0 {
+                    Label("\(account.activeSessions) active", systemImage: "terminal")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if account.usage?.earnedResetAvailable == true {
+                    Button("Claim Reset") {
+                        Task { await store.claimReset(accountId: account.id) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                    .disabled(store.isBusy)
+                }
+            }
+
+            if let pending = pendingForceRemove, pending.id == account.id {
+                HStack(spacing: 6) {
+                    Text("\(pending.activeSessions) active lease\(pending.activeSessions == 1 ? "" : "s"). Force remove?")
+                        .font(.caption2)
+                        .foregroundStyle(.red)
+                    Spacer()
+                    Button("Cancel") {
+                        pendingForceRemove = nil
+                    }
+                    .controlSize(.mini)
+                    Button("Force Remove", role: .destructive) {
+                        pendingForceRemove = nil
+                        Task { _ = await store.removeAccount(id: account.id, force: true) }
+                    }
+                    .controlSize(.mini)
+                }
+                .padding(.top, 2)
+            }
+        }
+        .padding(10)
+        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func quotaBar(title: String, window: QuotaWindow) -> some View {
+        HStack(spacing: 6) {
+            Text(title)
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(width: 18, alignment: .leading)
+            ProgressView(value: window.clampedFractionUsed)
+                .tint(window.clampedFractionUsed >= 0.9 ? .red : .accentColor)
+            Text("\(Int(window.percentUsed.rounded()))%")
+                .font(.caption2.monospacedDigit())
+                .frame(width: 30, alignment: .trailing)
+            if let resetsAt = window.resetsAtSecs {
+                Text(DurationFormatter.formatResetCountdown(resetsAtSecs: resetsAt, nowSecs: store.nowSecs))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(width: 44, alignment: .trailing)
+            }
+        }
+    }
+
+    private func readinessPill(_ readiness: AccountReadiness) -> some View {
+        let color: Color = switch readiness {
+        case .ready: .green
+        case .limited: .orange
+        case .held: .secondary
+        case .signedOut: .red
+        case .unknown: .secondary
+        }
+        return Text(readiness.displayLabel)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(color)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.14), in: Capsule())
+    }
+
+    private func banner(icon: String, tint: Color, text: String, onDismiss: (() -> Void)? = nil) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Image(systemName: icon)
+                .foregroundStyle(tint)
+                .font(.caption)
+            Text(text)
+                .font(.caption)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if let onDismiss {
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.caption2)
+                }
+                .buttonStyle(.borderless)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(tint.opacity(0.12))
+    }
+
+    private var isConnected: Bool {
+        if case .connected = store.state.connection { return true }
+        return false
+    }
+
+    private var statusDotColor: Color {
+        switch store.state.connection {
+        case .connected: return .green
+        case .connecting, .reconnecting: return .orange
+        case .disconnected: return .red
+        }
+    }
+
+    private var connectionSubtitle: String {
+        switch store.state.connection {
+        case .connected: return "vapord connected"
+        case .connecting: return "Connecting…"
+        case .reconnecting(let attempt, _): return "Reconnecting (#\(attempt))…"
+        case .disconnected: return "vapord offline"
+        }
+    }
+
+    private func providerShortName(_ provider: ProviderKind) -> String {
+        switch provider {
+        case .claude: return "Claude"
+        case .codex: return "Codex"
+        case .antigravity: return "Agy"
+        case .unknown(let raw): return raw.capitalized
+        }
+    }
+}

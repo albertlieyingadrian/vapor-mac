@@ -1,0 +1,141 @@
+import AppKit
+import Sparkle
+import SwiftUI
+import VaporMacCore
+
+@main
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+    private let store = PoolStore()
+    private var statusItem: NSStatusItem?
+    private var popover: NSPopover?
+    private var updaterController: SPUStandardUpdaterController?
+
+    static func main() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        app.run()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        if NotificationManager.isBundledApp {
+            updaterController = SPUStandardUpdaterController(
+                startingUpdater: true,
+                updaterDelegate: nil,
+                userDriverDelegate: nil
+            )
+            NotificationManager.shared.registerDelegateIfBundled()
+        }
+
+        NotificationManager.shared.onNotificationClick = { [weak self] in
+            self?.showPopover()
+        }
+
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if let button = item.button {
+            button.target = self
+            button.action = #selector(togglePopover(_:))
+        }
+        statusItem = item
+        updateStatusIcon(for: store.state.statusBadge)
+
+        let pop = NSPopover()
+        pop.contentSize = NSSize(width: 360, height: 460)
+        pop.behavior = .transient
+        pop.delegate = self
+        pop.contentViewController = NSHostingController(
+            rootView: PopoverRootView(
+                store: store,
+                canCheckForUpdates: updaterController != nil,
+                onCheckForUpdates: { [weak self] in
+                    self?.updaterController?.checkForUpdates(nil)
+                },
+                onQuit: {
+                    NSApplication.shared.terminate(nil)
+                }
+            )
+        )
+        popover = pop
+
+        store.onBadgeChange = { [weak self] badge in
+            self?.updateStatusIcon(for: badge)
+        }
+        store.start()
+    }
+
+    @objc private func togglePopover(_ sender: AnyObject?) {
+        guard let popover else { return }
+        if popover.isShown {
+            popover.performClose(sender)
+        } else {
+            showPopover()
+        }
+    }
+
+    private func showPopover() {
+        guard let popover, let button = statusItem?.button else { return }
+        if !popover.isShown {
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        }
+        popover.contentViewController?.view.window?.makeKey()
+    }
+
+    private func updateStatusIcon(for badge: PoolBadgeState) {
+        guard let button = statusItem?.button else { return }
+        let symbolName: String
+        let description: String
+        switch badge {
+        case .offline:
+            symbolName = "cloud.slash"
+            description = "Vapor (Offline)"
+        case .healthy:
+            symbolName = "cloud.fill"
+            description = "Vapor (Connected)"
+        case .attention:
+            symbolName = "exclamationmark.icloud.fill"
+            description = "Vapor (Needs Attention)"
+        }
+        let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: description)
+        image?.isTemplate = true
+        button.image = image
+        button.appearsDisabled = (badge == .offline)
+        button.toolTip = description
+    }
+
+    func popoverWillShow(_ notification: Notification) {
+        store.isPopoverOpen = true
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        store.isPopoverOpen = false
+    }
+}
+
+private struct PopoverRootView: View {
+    let store: PoolStore
+    let canCheckForUpdates: Bool
+    let onCheckForUpdates: () -> Void
+    let onQuit: () -> Void
+
+    var body: some View {
+        Group {
+            switch store.page {
+            case .pool:
+                PoolView(store: store)
+            case .addAccount:
+                AddAccountView(store: store)
+            case .settings:
+                SettingsView(
+                    store: store,
+                    canCheckForUpdates: canCheckForUpdates,
+                    onCheckForUpdates: onCheckForUpdates,
+                    onQuit: onQuit
+                )
+            }
+        }
+        .frame(width: 360)
+        .frame(maxHeight: 520)
+    }
+}
