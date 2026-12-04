@@ -12,6 +12,7 @@ enum PopoverPage: Equatable {
 enum MainTab: String, CaseIterable, Equatable {
     case tasks
     case pool
+    case activity
 }
 
 @MainActor
@@ -32,6 +33,8 @@ final class PoolStore {
     var errorMessage: String?
     var lastImportedCount: Int?
     var localDaemonPath: String?
+    var browserStatus: BrowserStatus = .notInstalled
+    var activityFilter: ActivityCategory = .all
 
     var isPopoverOpen = false {
         didSet {
@@ -42,6 +45,7 @@ final class PoolStore {
                 if case .connected = state.connection {
                     refreshTasksAndProjects()
                 }
+                refreshBrowserStatus()
             } else {
                 stopTickTimer()
             }
@@ -67,6 +71,8 @@ final class PoolStore {
     private var activeSocket: URLSessionWebSocketTask?
     private var tickTask: Task<Void, Never>?
     private var refreshTasksTask: Task<Void, Never>?
+    private var refreshBrowserTask: Task<Void, Never>?
+    private var browserRefreshGeneration: UInt64 = 0
     private var taskMutationGeneration: UInt64 = 0
     private var lastReportedBadge: PoolBadgeState = .offline
     private var inFlightCount = 0
@@ -429,6 +435,195 @@ final class PoolStore {
         }
         try? await Task.sleep(for: .milliseconds(500))
         reconnect()
+    }
+
+    // MARK: - Activity Log
+
+    func clearActivity() {
+        PoolReducer.clearActivity(state: &state)
+    }
+
+    // MARK: - Vapor Browser Companion (127.0.0.1:7846)
+
+    private struct BrowserRPCStatus: Decodable {
+        let ok: Bool
+        let error: String?
+    }
+
+    func refreshBrowserStatus() {
+        refreshBrowserTask?.cancel()
+        refreshBrowserTask = Task { [weak self] in
+            await self?.performBrowserStatusRefresh(cancelExistingTask: false)
+        }
+    }
+
+    private func performBrowserStatusRefresh(cancelExistingTask: Bool = true) async {
+        if cancelExistingTask {
+            refreshBrowserTask?.cancel()
+            refreshBrowserTask = nil
+        }
+        browserRefreshGeneration &+= 1
+        let generation = browserRefreshGeneration
+
+        let baseURL = LocalBrowserDiscovery.defaultBaseURL
+        let decoder = JSONDecoder()
+
+        guard let healthData = try? await sendBrowserRequest(method: "GET", path: "/health", baseURL: baseURL),
+              let health = try? decoder.decode(BrowserHealthResponse.self, from: healthData) else {
+            guard !Task.isCancelled, browserRefreshGeneration == generation else { return }
+            if let binaryPath = LocalBrowserDiscovery.findExecutable(homeDir: NSHomeDirectory()) {
+                browserStatus = .stopped(binaryPath: binaryPath)
+            } else {
+                browserStatus = .notInstalled
+            }
+            return
+        }
+
+        let listTabsBody = Data("{\"listTabs\":{}}".utf8)
+        async let tabsDataResult: Data? = try? self.sendBrowserRequest(
+            method: "POST",
+            path: "/rpc",
+            body: listTabsBody,
+            baseURL: baseURL
+        )
+        async let profilesDataResult: Data? = try? self.sendBrowserRequest(
+            method: "GET",
+            path: "/profiles",
+            baseURL: baseURL
+        )
+        let (tabsData, profilesData) = await (tabsDataResult, profilesDataResult)
+        guard !Task.isCancelled, browserRefreshGeneration == generation else { return }
+
+        let tabs: [BrowserTab] = {
+            guard let tabsData,
+                  let envelope = try? decoder.decode(BrowserRPCEnvelope<[BrowserTab]>.self, from: tabsData),
+                  envelope.ok,
+                  let list = envelope.data else {
+                return []
+            }
+            return list
+        }()
+
+        let profiles: [BrowserProfileSummary] = {
+            guard let profilesData,
+                  let envelope = try? decoder.decode(BrowserRPCEnvelope<BrowserProfilesPayload>.self, from: profilesData),
+                  envelope.ok,
+                  let payload = envelope.data else {
+                return []
+            }
+            return payload.profiles
+        }()
+
+        browserStatus = .running(version: health.version, tabs: tabs, profiles: profiles)
+    }
+
+    func closeBrowserTab(tabId: String) async {
+        await performBusyAction {
+            let payload: [String: [String: String]] = ["closeTab": ["tabId": tabId]]
+            let body = try JSONSerialization.data(withJSONObject: payload)
+            let data = try await self.sendBrowserRequest(
+                method: "POST",
+                path: "/rpc",
+                body: body,
+                baseURL: LocalBrowserDiscovery.defaultBaseURL
+            )
+            var rpcError: String?
+            if let status = try? JSONDecoder().decode(BrowserRPCStatus.self, from: data), !status.ok {
+                rpcError = status.error ?? "Failed to close browser tab."
+            }
+            await self.performBrowserStatusRefresh()
+            if let rpcError {
+                self.errorMessage = rpcError
+            }
+        }
+    }
+
+    func closeAllBrowserTabs() async {
+        guard case .running(_, let tabs, _) = browserStatus, !tabs.isEmpty else { return }
+        await performBusyAction {
+            let baseURL = LocalBrowserDiscovery.defaultBaseURL
+            for tab in tabs {
+                let payload: [String: [String: String]] = ["closeTab": ["tabId": tab.tabId]]
+                let body = try JSONSerialization.data(withJSONObject: payload)
+                _ = try? await self.sendBrowserRequest(
+                    method: "POST",
+                    path: "/rpc",
+                    body: body,
+                    baseURL: baseURL
+                )
+            }
+            await self.performBrowserStatusRefresh()
+        }
+    }
+
+    func startBrowserDaemon() async {
+        let binaryPath: String?
+        if case .stopped(let path) = browserStatus {
+            binaryPath = path
+        } else {
+            binaryPath = LocalBrowserDiscovery.findExecutable(homeDir: NSHomeDirectory())
+        }
+        guard let binaryPath else {
+            errorMessage = "Vapor Browser binary not found."
+            return
+        }
+
+        beginBusy()
+        defer { endBusy() }
+
+        let launched: Bool = await Task.detached(priority: .userInitiated) {
+            Self.runProcess(executable: binaryPath, arguments: ["service", "install"]) == 0
+        }.value
+
+        if !launched {
+            errorMessage = "Could not start Vapor Browser daemon."
+        }
+        for _ in 0..<4 {
+            try? await Task.sleep(for: .milliseconds(400))
+            await performBrowserStatusRefresh()
+            if case .running = browserStatus {
+                break
+            }
+        }
+    }
+
+    func installVaporBrowser() {
+        do {
+            try TerminalLauncher.launchScript(
+                LocalBrowserDiscovery.installScript(),
+                prefix: "vapor-browser-install"
+            )
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func sendBrowserRequest(
+        method: String,
+        path: String,
+        body: Data? = nil,
+        baseURL: URL
+    ) async throws -> Data {
+        guard let url = URL(string: path, relativeTo: baseURL) else {
+            throw URLError(.badURL)
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.timeoutInterval = 2.5
+        if let body {
+            request.httpBody = body
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+            throw NSError(
+                domain: "VaporBrowser",
+                code: code,
+                userInfo: [NSLocalizedDescriptionKey: "Vapor Browser returned HTTP \(code)"]
+            )
+        }
+        return data
     }
 
     // MARK: - Helpers
