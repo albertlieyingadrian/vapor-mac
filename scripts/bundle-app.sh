@@ -99,6 +99,21 @@ mkdir -p "$OUT_PATH/Contents/MacOS" "$OUT_PATH/Contents/Frameworks" "$OUT_PATH/C
 cp "$BINARY_PATH" "$OUT_PATH/Contents/MacOS/Vapor"
 chmod 755 "$OUT_PATH/Contents/MacOS/Vapor"
 
+# Copy macOS AppIcon.icns, menu bar template icons, and SwiftPM resource bundle if present
+RES_SRC="$ROOT_DIR/Sources/VaporApp/Resources"
+if [[ -f "$RES_SRC/AppIcon.icns" ]]; then
+  cp "$RES_SRC/AppIcon.icns" "$OUT_PATH/Contents/Resources/AppIcon.icns"
+fi
+for icon_png in MenuBarIcon.png MenuBarIcon@2x.png; do
+  if [[ -f "$RES_SRC/$icon_png" ]]; then
+    cp "$RES_SRC/$icon_png" "$OUT_PATH/Contents/Resources/$icon_png"
+  fi
+done
+SWIFTPM_BUNDLE="$(dirname "$BINARY_PATH")/VaporMac_VaporApp.bundle"
+if [[ -d "$SWIFTPM_BUNDLE" ]]; then
+  ditto "$SWIFTPM_BUNDLE" "$OUT_PATH/Contents/Resources/VaporMac_VaporApp.bundle"
+fi
+
 ditto "$SPARKLE_SRC" "$OUT_PATH/Contents/Frameworks/Sparkle.framework"
 
 cat > "$OUT_PATH/Contents/Info.plist" <<EOF
@@ -112,6 +127,8 @@ cat > "$OUT_PATH/Contents/Info.plist" <<EOF
   <string>Vapor</string>
   <key>CFBundleExecutable</key>
   <string>Vapor</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
   <string>town.vapor.mac</string>
   <key>CFBundleInfoDictionaryVersion</key>

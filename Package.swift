@@ -23,6 +23,16 @@ targets.append(
         dependencies: [
             "VaporMacCore",
             .product(name: "Sparkle", package: "Sparkle"),
+        ],
+        exclude: [
+            "Resources/AppIcon.svg",
+            "Resources/MenuBarIcon.svg",
+            "Resources/vapor-mark.svg",
+        ],
+        resources: [
+            .copy("Resources/AppIcon.icns"),
+            .copy("Resources/MenuBarIcon.png"),
+            .copy("Resources/MenuBarIcon@2x.png"),
         ]
     )
 )
