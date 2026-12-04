@@ -85,24 +85,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.contentViewController?.view.window?.makeKey()
     }
 
+    private func loadMenuBarIcon(attention: Bool) -> NSImage? {
+        let baseImage: NSImage? = {
+            if let url = Bundle.module.url(forResource: "MenuBarIcon@2x", withExtension: "png")
+                ?? Bundle.module.url(forResource: "MenuBarIcon", withExtension: "png")
+                ?? Bundle.main.url(forResource: "MenuBarIcon@2x", withExtension: "png")
+                ?? Bundle.main.url(forResource: "MenuBarIcon", withExtension: "png"),
+               let img = NSImage(contentsOf: url)
+            {
+                img.size = NSSize(width: 18, height: 18)
+                return img
+            }
+            return nil
+        }()
+
+        guard let baseImage else { return nil }
+
+        if !attention {
+            baseImage.isTemplate = true
+            return baseImage
+        }
+
+        let size = NSSize(width: 18, height: 18)
+        let badged = NSImage(size: size, flipped: false) { rect in
+            baseImage.draw(in: rect)
+            let dotRect = NSRect(x: rect.width - 5.2, y: rect.height - 5.2, width: 4.4, height: 4.4)
+            NSColor.black.setFill()
+            NSBezierPath(ovalIn: dotRect).fill()
+            return true
+        }
+        badged.isTemplate = true
+        return badged
+    }
+
     private func updateStatusIcon(for badge: PoolBadgeState) {
         guard let button = statusItem?.button else { return }
-        let symbolName: String
         let description: String
+        let fallbackSymbol: String
         switch badge {
         case .offline:
-            symbolName = "cloud.slash"
             description = "Vapor (Offline)"
+            fallbackSymbol = "cloud.slash"
         case .healthy:
-            symbolName = "cloud.fill"
             description = "Vapor (Connected)"
+            fallbackSymbol = "cloud.fill"
         case .attention:
-            symbolName = "exclamationmark.icloud.fill"
             description = "Vapor (Needs Attention)"
+            fallbackSymbol = "exclamationmark.icloud.fill"
         }
-        let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: description)
-        image?.isTemplate = true
-        button.image = image
+
+        if let custom = loadMenuBarIcon(attention: badge == .attention) {
+            button.image = custom
+        } else {
+            let fallback = NSImage(systemSymbolName: fallbackSymbol, accessibilityDescription: description)
+            fallback?.isTemplate = true
+            button.image = fallback
+        }
+        button.image?.accessibilityDescription = description
         button.appearsDisabled = (badge == .offline)
         button.toolTip = description
     }

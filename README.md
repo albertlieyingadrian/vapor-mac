@@ -1,4 +1,14 @@
-# Vapor for macOS
+<p align="center">
+  <a href="https://vapor.town">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://vapor.town/brand/vapor-mark-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset="https://vapor.town/brand/vapor-mark-light.svg" />
+      <img alt="Vapor" src="https://vapor.town/brand/vapor-mark-dark.svg" width="72" height="72" />
+    </picture>
+  </a>
+</p>
+
+<h1 align="center">Vapor for macOS</h1>
 
 A lightweight macOS menu bar companion for [`vapord`](https://github.com/hraness/vapor) — watch live AI coding account quotas, claim earned resets in one click, enroll isolated Claude & Codex profiles, and get notified on limit hits and session handoffs.
 
@@ -26,7 +36,7 @@ You can also download the `.dmg` or `.zip` directly from [GitHub Releases](https
 
 ## Features
 
-- **Live Menu Bar Status** — Monochrome SF Symbol template icon reflecting `vapord` connectivity and pool health (offline, healthy, or attention needed).
+- **Live Menu Bar Status** — Monochrome Euler Spiral (`欧拉烟`) template icon reflecting `vapord` connectivity and pool health (offline, healthy, or attention needed).
 - **Real-Time Quota & Lease Dashboard** — Connects to `vapord` over WebSocket (`/v1/events`) with capped exponential backoff (`1s…30s`), showing 5-hour and 7-day rolling quota bars, live reset countdowns (ticking only while the popover is open), active lease counts, and one-click **Probe**, **Claim Reset**, **Hold / Unhold**, and **Remove** (with active-lease conflict confirmation).
 - **Zero-Prompt Isolated Profile Enrollment** — Add Claude (`CLAUDE_CONFIG_DIR`) or Codex (`CODEX_HOME`) accounts via self-deleting `.command` files opened in Terminal.app — zero AppleScript, zero TCC/Automation prompts, and no `.sheet()` dismissal when switching windows.
 - **Smart macOS Notifications** — Cooldown-throttled, deduplicated alerts for limit hits, earned resets, and session handoffs, suppressed while the popover is already open. Clicking a notification opens the popover.
