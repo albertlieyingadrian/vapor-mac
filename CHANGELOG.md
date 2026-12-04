@@ -2,6 +2,13 @@
 
 All notable changes to Vapor for macOS will be documented in this file.
 
+## 0.2.0
+
+- **Self-Organizing Rex Task Dispatch** — Pinned Quick Dispatch bar at the top of the popover (`⌘↵` to send) with `[Auto / Project ▾]` (discovered from `vapord`'s `/v1/projects`) and `[Claude / Codex ▾]` inline pills.
+- **`⌘⇧V` Global Hotkey** — Carbon `RegisterEventHotKey` shortcut (zero Accessibility permissions required) toggles/opens the popover from any app and focuses the dispatch prompt; `Esc` closes the popover cleanly.
+- **`Tasks | Pool` Live Feed & 1-Click Jump to Rex** — Segmented `Tasks | Pool` view streaming `task_updated` and `task_removed` events over `/v1/events`, with deterministic active-first task sorting (capped at 100), elapsed time, account badges, context-menu/hover dismiss, and 1-click focus that activates the target Rex session/window/block.
+- **`VaporMacCore` v0.2 Wire Contract** — Added `TaskState`, `TaskRecord`, `DispatchRequest`, `DispatchResponse`, `FocusTaskResponse`, `DismissTaskResponse`, `ProjectInfo`, `RexFocusHelper`, updated Rust golden `v1.json` fixture assertions (12 `PoolEvent` variants), and extended 500-seed DST fuzzing with task bursts.
+
 ## 0.1.0
 
 - Initial release of Vapor for macOS (`town.vapor.mac`, macOS 14+).

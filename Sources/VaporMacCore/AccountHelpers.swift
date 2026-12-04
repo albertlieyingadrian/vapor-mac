@@ -216,6 +216,18 @@ public enum DurationFormatter {
         return formatRemaining(seconds: resetsAtSecs - nowSecs)
     }
 
+    /// Formats elapsed time since `startSecs` relative to `nowSecs` (e.g. `"now"`, `"12s"`, `"4m"`, `"2h 14m"`).
+    public static func formatElapsed(since startSecs: UInt64, nowSecs: UInt64) -> String {
+        guard nowSecs > startSecs else {
+            return "now"
+        }
+        let elapsed = nowSecs - startSecs
+        if elapsed < 60 {
+            return "\(elapsed)s"
+        }
+        return formatRemaining(seconds: elapsed)
+    }
+
     /// Formats a positive duration in seconds (e.g. `"2h 14m"`, `"45m"`, `"<1m"`, `"now"`).
     public static func formatRemaining(seconds: UInt64) -> String {
         if seconds == 0 {

@@ -10,7 +10,7 @@
 
 <h1 align="center">Vapor for macOS</h1>
 
-A lightweight macOS menu bar companion for [`vapord`](https://github.com/hraness/vapor) — watch live AI coding account quotas, claim earned resets in one click, enroll isolated Claude & Codex profiles, and get notified on limit hits and session handoffs.
+A lightweight macOS menu bar subscription & task router for [`vapord`](https://github.com/hraness/vapor) — paired with [Rex](https://github.com/hraness/rex) for self-organizing task dispatch from anywhere (`⌘⇧V`), or usable standalone as a multi-account AI coding router to watch live quotas, claim earned resets in one click, enroll isolated Claude & Codex profiles, and get notified on limit hits and session handoffs.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/vapor-mac-dark.svg">
@@ -36,8 +36,9 @@ You can also download the `.dmg` or `.zip` directly from [GitHub Releases](https
 
 ## Features
 
+- **`⌘⇧V` Quick Task Dispatch (Paired with Rex)** — Press `⌘⇧V` from any app (zero Accessibility permissions required) to open the popover, type a prompt, pick `[Auto / Project]` and `[Claude / Codex]`, and press `⌘↵` to dispatch into a self-organizing Rex session/window. Click any row in the live **Tasks** feed to jump straight to its Rex block in one click, or press `Esc` to close.
+- **Standalone Subscription & Quota Router** — Works with or without Rex. Switch to the **Pool** tab to connect to `vapord` over WebSocket (`/v1/events`) with capped exponential backoff (`1s…30s`), monitor 5-hour and 7-day rolling quota bars, live reset countdowns (ticking only while the popover is open), active lease counts, and one-click **Probe**, **Claim Reset**, **Hold / Unhold**, and **Remove** (with active-lease conflict confirmation).
 - **Live Menu Bar Status** — Monochrome Euler Spiral (`欧拉烟`) template icon reflecting `vapord` connectivity and pool health (offline, healthy, or attention needed).
-- **Real-Time Quota & Lease Dashboard** — Connects to `vapord` over WebSocket (`/v1/events`) with capped exponential backoff (`1s…30s`), showing 5-hour and 7-day rolling quota bars, live reset countdowns (ticking only while the popover is open), active lease counts, and one-click **Probe**, **Claim Reset**, **Hold / Unhold**, and **Remove** (with active-lease conflict confirmation).
 - **Zero-Prompt Isolated Profile Enrollment** — Add Claude (`CLAUDE_CONFIG_DIR`) or Codex (`CODEX_HOME`) accounts via self-deleting `.command` files opened in Terminal.app — zero AppleScript, zero TCC/Automation prompts, and no `.sheet()` dismissal when switching windows.
 - **Smart macOS Notifications** — Cooldown-throttled, deduplicated alerts for limit hits, earned resets, and session handoffs, suppressed while the popover is already open. Clicking a notification opens the popover.
 - **Local & Remote Daemons** — Connects to `http://127.0.0.1:7845` by default with one-click local daemon start, or point Settings at any remote `http://` / `https://` `vapord` endpoint.
@@ -46,8 +47,8 @@ You can also download the `.dmg` or `.zip` directly from [GitHub Releases](https
 
 Vapor for macOS is split into two SwiftPM targets:
 
-- **`Sources/VaporMacCore/`** — Pure Foundation, cross-platform (`macOS` + `Linux`) wire models, deterministic `PoolReducer`, `NotificationPolicy`, `ReconnectBackoff`, `AccountSlug`, `ProfileLoginPlan`, `LocalDaemonDiscovery`, and `DurationFormatter`. Covered by unit tests and 500-seed deterministic simulation testing (DST).
-- **`Sources/VaporApp/`** — Thin 7-file macOS AppKit + SwiftUI + Sparkle 2 shell (`AppDelegate`, `PoolStore`, `PoolView`, `AddAccountView`, `SettingsView`, `NotificationManager`, `TerminalLauncher`) with zero business logic.
+- **`Sources/VaporMacCore/`** — Pure Foundation, cross-platform (`macOS` + `Linux`) wire models (`PoolSnapshot`, `TaskRecord`, `DispatchRequest`, `FocusTaskResponse`, `ProjectInfo`, 12 `PoolEvent` variants), deterministic `PoolReducer`, `RexFocusHelper`, `NotificationPolicy`, `ReconnectBackoff`, `AccountSlug`, `ProfileLoginPlan`, `LocalDaemonDiscovery`, and `DurationFormatter`. Covered by unit tests, canonical Rust golden `v1.json` contract tests, and 500-seed deterministic simulation testing (DST).
+- **`Sources/VaporApp/`** — Thin macOS AppKit + SwiftUI + Sparkle 2 shell (`AppDelegate`, `GlobalHotkey`, `PoolStore`, `PoolView`, `TasksView`, `AddAccountView`, `SettingsView`, `NotificationManager`, `TerminalLauncher`) with zero business logic and zero extra SwiftPM dependencies.
 
 ## Linux-First CI
 

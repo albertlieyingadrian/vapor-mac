@@ -2,8 +2,8 @@ import Foundation
 
 /// Build and distribution metadata for Vapor for macOS.
 public enum VaporMacVersion {
-    public static let current = "0.1.0"
-    public static let buildNumber = "1"
+    public static let current = "0.2.0"
+    public static let buildNumber = "2"
     public static let sparklePublicKey = "q3Sn8WkrC5wZWxnaTYiCt/EMw2ioJXjHJ+vm21jgf2Q="
 }
 
@@ -565,6 +565,240 @@ public struct HoldAccountRequest: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+/// Lifecycle state of a dispatched Rex task, with forward-compatible decoding.
+public enum TaskState: Equatable, Hashable, Sendable {
+    case launching
+    case working
+    case waiting
+    case idle
+    case exited
+    case failed
+    case unknown(String)
+
+    public var rawValue: String {
+        switch self {
+        case .launching: return "launching"
+        case .working: return "working"
+        case .waiting: return "waiting"
+        case .idle: return "idle"
+        case .exited: return "exited"
+        case .failed: return "failed"
+        case .unknown(let value): return value
+        }
+    }
+
+    public var isActive: Bool {
+        switch self {
+        case .launching, .working, .waiting, .idle:
+            return true
+        case .exited, .failed, .unknown:
+            return false
+        }
+    }
+
+    public var displayLabel: String {
+        switch self {
+        case .launching: return "Launching"
+        case .working: return "Working"
+        case .waiting: return "Waiting"
+        case .idle: return "Idle"
+        case .exited: return "Exited"
+        case .failed: return "Failed"
+        case .unknown(let value): return value.replacingOccurrences(of: "_", with: " ").capitalized
+        }
+    }
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "launching": self = .launching
+        case "working": self = .working
+        case "waiting": self = .waiting
+        case "idle": self = .idle
+        case "exited": self = .exited
+        case "failed": self = .failed
+        default: self = .unknown(rawValue)
+        }
+    }
+}
+
+extension TaskState: Codable {
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        self.init(rawValue: raw)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+}
+
+/// Dispatched task tracked by `vapord` and linked to a Rex session/window/block.
+public struct TaskRecord: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let id: String
+    public let prompt: String
+    public let title: String
+    public let provider: ProviderKind
+    public let cwd: String
+    public let project: String
+    public let rexSession: String
+    public let rexWindow: String?
+    public let rexBlock: String?
+    public let accountId: String?
+    public let sessionId: String?
+    public let pid: UInt32?
+    public let state: TaskState
+    public let headline: String
+    public let createdAtSecs: UInt64
+    public let updatedAtSecs: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case prompt
+        case title
+        case provider
+        case cwd
+        case project
+        case rexSession = "rex_session"
+        case rexWindow = "rex_window"
+        case rexBlock = "rex_block"
+        case accountId = "account_id"
+        case sessionId = "session_id"
+        case pid
+        case state
+        case headline
+        case createdAtSecs = "created_at_secs"
+        case updatedAtSecs = "updated_at_secs"
+    }
+
+    public init(
+        id: String,
+        prompt: String,
+        title: String,
+        provider: ProviderKind,
+        cwd: String,
+        project: String,
+        rexSession: String,
+        rexWindow: String? = nil,
+        rexBlock: String? = nil,
+        accountId: String? = nil,
+        sessionId: String? = nil,
+        pid: UInt32? = nil,
+        state: TaskState,
+        headline: String,
+        createdAtSecs: UInt64,
+        updatedAtSecs: UInt64
+    ) {
+        self.id = id
+        self.prompt = prompt
+        self.title = title
+        self.provider = provider
+        self.cwd = cwd
+        self.project = project
+        self.rexSession = rexSession
+        self.rexWindow = rexWindow
+        self.rexBlock = rexBlock
+        self.accountId = accountId
+        self.sessionId = sessionId
+        self.pid = pid
+        self.state = state
+        self.headline = headline
+        self.createdAtSecs = createdAtSecs
+        self.updatedAtSecs = updatedAtSecs
+    }
+}
+
+/// Request payload for `POST /v1/dispatch`.
+public struct DispatchRequest: Codable, Equatable, Hashable, Sendable {
+    public let prompt: String
+    public let project: String?
+    public let cwd: String?
+    public let provider: ProviderKind?
+
+    public init(
+        prompt: String,
+        project: String? = nil,
+        cwd: String? = nil,
+        provider: ProviderKind? = nil
+    ) {
+        self.prompt = prompt
+        self.project = project
+        self.cwd = cwd
+        self.provider = provider
+    }
+}
+
+/// Response payload for `POST /v1/dispatch`.
+public struct DispatchResponse: Codable, Equatable, Hashable, Sendable {
+    public let task: TaskRecord
+
+    public init(task: TaskRecord) {
+        self.task = task
+    }
+}
+
+/// Response payload for `POST /v1/tasks/{id}/focus`.
+public struct FocusTaskResponse: Codable, Equatable, Hashable, Sendable {
+    public let focusedBlock: Bool
+    public let needsAppActivate: Bool
+    public let rexSession: String
+    public let rexWindow: String?
+    public let rexBlock: String?
+
+    enum CodingKeys: String, CodingKey {
+        case focusedBlock = "focused_block"
+        case needsAppActivate = "needs_app_activate"
+        case rexSession = "rex_session"
+        case rexWindow = "rex_window"
+        case rexBlock = "rex_block"
+    }
+
+    public init(
+        focusedBlock: Bool,
+        needsAppActivate: Bool,
+        rexSession: String,
+        rexWindow: String? = nil,
+        rexBlock: String? = nil
+    ) {
+        self.focusedBlock = focusedBlock
+        self.needsAppActivate = needsAppActivate
+        self.rexSession = rexSession
+        self.rexWindow = rexWindow
+        self.rexBlock = rexBlock
+    }
+}
+
+/// Response payload for `DELETE /v1/tasks/{id}`.
+public struct DismissTaskResponse: Codable, Equatable, Hashable, Sendable {
+    public let dismissed: Bool
+
+    public init(dismissed: Bool) {
+        self.dismissed = dismissed
+    }
+}
+
+/// Known project directory discovered under `~/src` or active Rex sessions (`GET /v1/projects`).
+public struct ProjectInfo: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let name: String
+    public let path: String
+    public let activeRexSession: Bool
+
+    public var id: String { path }
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case path
+        case activeRexSession = "active_rex_session"
+    }
+
+    public init(name: String, path: String, activeRexSession: Bool) {
+        self.name = name
+        self.path = path
+        self.activeRexSession = activeRexSession
+    }
+}
+
 /// Push events streamed over `vapord`'s WebSocket endpoint (`/v1/events`).
 /// Internally tagged by `"type"` with flattened struct variants.
 public enum PoolEvent: Equatable, Hashable, Sendable {
@@ -592,6 +826,8 @@ public enum PoolEvent: Equatable, Hashable, Sendable {
     case limitHit(sessionId: String, accountId: String, provider: ProviderKind, reason: String)
     case handoffCommitted(HandoffReceipt)
     case resetEligible(accountId: String, provider: ProviderKind, claimUrl: String?)
+    case taskUpdated(TaskRecord)
+    case taskRemoved(taskId: String)
     case unknown(String)
 
     public var eventTypeName: String {
@@ -606,6 +842,8 @@ public enum PoolEvent: Equatable, Hashable, Sendable {
         case .limitHit: return "limit_hit"
         case .handoffCommitted: return "handoff_committed"
         case .resetEligible: return "reset_eligible"
+        case .taskUpdated: return "task_updated"
+        case .taskRemoved: return "task_removed"
         case .unknown(let name): return name
         }
     }
@@ -626,6 +864,7 @@ extension PoolEvent: Codable {
         case durationSecs = "duration_secs"
         case reason
         case claimUrl = "claim_url"
+        case taskId = "task_id"
     }
 
     public init(from decoder: any Decoder) throws {
@@ -691,6 +930,11 @@ extension PoolEvent: Codable {
             let provider = try container.decode(ProviderKind.self, forKey: .provider)
             let claimUrl = try container.decodeIfPresent(String.self, forKey: .claimUrl)
             self = .resetEligible(accountId: accountId, provider: provider, claimUrl: claimUrl)
+        case "task_updated":
+            self = .taskUpdated(try TaskRecord(from: decoder))
+        case "task_removed":
+            let taskId = try container.decode(String.self, forKey: .taskId)
+            self = .taskRemoved(taskId: taskId)
         default:
             self = .unknown(typeName)
         }
@@ -739,6 +983,10 @@ extension PoolEvent: Codable {
             try container.encode(accountId, forKey: .accountId)
             try container.encode(provider, forKey: .provider)
             try container.encode(claimUrl, forKey: .claimUrl)
+        case .taskUpdated(let task):
+            try task.encode(to: encoder)
+        case .taskRemoved(let taskId):
+            try container.encode(taskId, forKey: .taskId)
         case .unknown:
             break
         }

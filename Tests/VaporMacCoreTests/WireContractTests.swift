@@ -7,8 +7,8 @@ final class WireContractTests: XCTestCase {
     private let encoder = JSONEncoder()
 
     func testVaporMacVersionConstants() {
-        XCTAssertEqual(VaporMacVersion.current, "0.1.0")
-        XCTAssertEqual(VaporMacVersion.buildNumber, "1")
+        XCTAssertEqual(VaporMacVersion.current, "0.2.0")
+        XCTAssertEqual(VaporMacVersion.buildNumber, "2")
         XCTAssertEqual(
             VaporMacVersion.sparklePublicKey,
             "q3Sn8WkrC5wZWxnaTYiCt/EMw2ioJXjHJ+vm21jgf2Q="
@@ -101,6 +101,24 @@ final class WireContractTests: XCTestCase {
         XCTAssertEqual(try decoder.decode(ModelTier.self, from: Data("\"standard\"".utf8)), .standard)
         XCTAssertEqual(try decoder.decode(ModelTier.self, from: Data("\"hydrogen\"".utf8)), .hydrogen)
         XCTAssertEqual(try decoder.decode(ModelTier.self, from: Data("\"ultra\"".utf8)), .unknown("ultra"))
+
+        // TaskState forward compatibility & isActive
+        let activeStates: [(String, TaskState)] = [
+            ("launching", .launching),
+            ("working", .working),
+            ("waiting", .waiting),
+            ("idle", .idle),
+        ]
+        for (raw, expected) in activeStates {
+            let decoded = try decoder.decode(TaskState.self, from: Data("\"\(raw)\"".utf8))
+            XCTAssertEqual(decoded, expected)
+            XCTAssertTrue(decoded.isActive)
+        }
+        for (raw, expected) in [("exited", TaskState.exited), ("failed", .failed), ("paused_v2", .unknown("paused_v2"))] {
+            let decoded = try decoder.decode(TaskState.self, from: Data("\"\(raw)\"".utf8))
+            XCTAssertEqual(decoded, expected)
+            XCTAssertFalse(decoded.isActive)
+        }
     }
 
     func testPoolSnapshotAndQuotaWindowPercentUsed() throws {
@@ -233,6 +251,15 @@ final class WireContractTests: XCTestCase {
         """
         let deleted = try decoder.decode(DeleteAccountResponse.self, from: Data(deleteJson.utf8))
         XCTAssertEqual(deleted, DeleteAccountResponse(removed: true, revokedLeases: 2))
+
+        let dismissJson = #"{"dismissed": true}"#
+        let dismissed = try decoder.decode(DismissTaskResponse.self, from: Data(dismissJson.utf8))
+        XCTAssertEqual(dismissed, DismissTaskResponse(dismissed: true))
+
+        let dispatchReq = DispatchRequest(prompt: "fix lint", project: "vapor", cwd: nil, provider: .claude)
+        let encodedReq = try encoder.encode(dispatchReq)
+        let decodedReq = try decoder.decode(DispatchRequest.self, from: encodedReq)
+        XCTAssertEqual(decodedReq, dispatchReq)
     }
 
     func testAllPoolEventVariantsDecodeAndRoundTrip() throws {
@@ -378,6 +405,39 @@ final class WireContractTests: XCTestCase {
             (
                 """
                 {
+                  "type": "task_updated",
+                  "id": "task-01",
+                  "prompt": "@vapor fix ci lint failure in http router",
+                  "title": "fix-ci-lint",
+                  "provider": "claude",
+                  "cwd": "/Users/dev/src/vapor",
+                  "project": "vapor",
+                  "rex_session": "vapor",
+                  "rex_window": "ci",
+                  "rex_block": "blk-42",
+                  "account_id": "claude:work",
+                  "session_id": "sess-01",
+                  "pid": 4242,
+                  "state": "working",
+                  "headline": "Running on claude:work",
+                  "created_at_secs": 1765000000,
+                  "updated_at_secs": 1765000120
+                }
+                """,
+                { if case .taskUpdated(let t) = $0 { return t.id == "task-01" && t.state == .working && t.pid == 4242 } else { return false } }
+            ),
+            (
+                """
+                {
+                  "type": "task_removed",
+                  "task_id": "task-01"
+                }
+                """,
+                { if case .taskRemoved(let tid) = $0 { return tid == "task-01" } else { return false } }
+            ),
+            (
+                """
+                {
                   "type": "future_plugin_event_v2",
                   "arbitrary_payload": {"nested": [1, 2, 3]}
                 }
@@ -402,6 +462,10 @@ final class WireContractTests: XCTestCase {
             let poolSnapshot: PoolSnapshot
             let claimResetResponse: ClaimResetResponse
             let importAccountsResponse: ImportAccountsResponse
+            let taskRecord: TaskRecord
+            let dispatchResponse: DispatchResponse
+            let focusTaskResponse: FocusTaskResponse
+            let projectInfo: ProjectInfo
             let poolEvents: [String: PoolEvent]
 
             enum CodingKeys: String, CodingKey {
@@ -409,6 +473,10 @@ final class WireContractTests: XCTestCase {
                 case poolSnapshot = "pool_snapshot"
                 case claimResetResponse = "claim_reset_response"
                 case importAccountsResponse = "import_accounts_response"
+                case taskRecord = "task_record"
+                case dispatchResponse = "dispatch_response"
+                case focusTaskResponse = "focus_task_response"
+                case projectInfo = "project_info"
                 case poolEvents = "pool_events"
             }
         }
@@ -516,8 +584,44 @@ final class WireContractTests: XCTestCase {
         XCTAssertEqual(imported.imported, [claudeWork])
         XCTAssertEqual(imported.skipped, ["claude:personal"])
 
-        // 5. All 10 pool_events entries
-        XCTAssertEqual(fixture.poolEvents.count, 10)
+        // 5. task_record, dispatch_response, focus_task_response, project_info
+        let expectedTask = TaskRecord(
+            id: "task-01",
+            prompt: "@vapor fix ci lint failure in http router",
+            title: "fix-ci-lint",
+            provider: .claude,
+            cwd: "/Users/dev/src/vapor",
+            project: "vapor",
+            rexSession: "vapor",
+            rexWindow: "ci",
+            rexBlock: "blk-42",
+            accountId: "claude:work",
+            sessionId: "sess-01",
+            pid: 4242,
+            state: .working,
+            headline: "Running on claude:work",
+            createdAtSecs: 1765000000,
+            updatedAtSecs: 1765000120
+        )
+        XCTAssertEqual(fixture.taskRecord, expectedTask)
+        XCTAssertEqual(fixture.dispatchResponse, DispatchResponse(task: expectedTask))
+        XCTAssertEqual(
+            fixture.focusTaskResponse,
+            FocusTaskResponse(
+                focusedBlock: true,
+                needsAppActivate: false,
+                rexSession: "vapor",
+                rexWindow: "ci",
+                rexBlock: "blk-42"
+            )
+        )
+        XCTAssertEqual(
+            fixture.projectInfo,
+            ProjectInfo(name: "vapor", path: "/Users/dev/src/vapor", activeRexSession: true)
+        )
+
+        // 6. All 12 pool_events entries
+        XCTAssertEqual(fixture.poolEvents.count, 12)
 
         XCTAssertEqual(fixture.poolEvents["account_updated"], .accountUpdated(claudePersonal))
         XCTAssertEqual(
@@ -578,6 +682,8 @@ final class WireContractTests: XCTestCase {
             )
         )
         XCTAssertEqual(fixture.poolEvents["snapshot"], .snapshot(snap))
+        XCTAssertEqual(fixture.poolEvents["task_removed"], .taskRemoved(taskId: "task-01"))
+        XCTAssertEqual(fixture.poolEvents["task_updated"], .taskUpdated(expectedTask))
         XCTAssertEqual(
             fixture.poolEvents["usage_observed"],
             .usageObserved(accountId: "claude:work", provider: .claude, usage: workUsage)

@@ -316,5 +316,178 @@ final class PoolReducerAndHelpersTests: XCTestCase {
         XCTAssertEqual(DurationFormatter.formatRemaining(seconds: 2 * 3600 + 14 * 60), "2h 14m")
         XCTAssertEqual(DurationFormatter.formatRemaining(seconds: 24 * 3600), "1d")
         XCTAssertEqual(DurationFormatter.formatRemaining(seconds: 2 * 86400 + 5 * 3600), "2d 5h")
+
+        XCTAssertEqual(DurationFormatter.formatElapsed(since: 100, nowSecs: 100), "now")
+        XCTAssertEqual(DurationFormatter.formatElapsed(since: 120, nowSecs: 100), "now")
+        XCTAssertEqual(DurationFormatter.formatElapsed(since: 100, nowSecs: 142), "42s")
+        XCTAssertEqual(DurationFormatter.formatElapsed(since: 100, nowSecs: 100 + 5 * 60), "5m")
+        XCTAssertEqual(DurationFormatter.formatElapsed(since: 100, nowSecs: 100 + 2 * 3600 + 14 * 60), "2h 14m")
+    }
+
+    // MARK: - TaskReducer & RexFocusHelper
+
+    private func makeTask(
+        id: String,
+        state: TaskState,
+        createdAt: UInt64 = 1_000,
+        updatedAt: UInt64
+    ) -> TaskRecord {
+        TaskRecord(
+            id: id,
+            prompt: "prompt \(id)",
+            title: "title-\(id)",
+            provider: .claude,
+            cwd: "/Users/dev/src/vapor",
+            project: "vapor",
+            rexSession: "vapor",
+            rexWindow: "main",
+            rexBlock: "blk-\(id)",
+            accountId: "claude:work",
+            sessionId: "sess-\(id)",
+            pid: 1000,
+            state: state,
+            headline: "Working on \(id)",
+            createdAtSecs: createdAt,
+            updatedAtSecs: updatedAt
+        )
+    }
+
+    func testTaskSortingActiveFirstThenInactiveAndCapAt100() {
+        var state = PoolState()
+        let tExitedNew = makeTask(id: "exited-new", state: .exited, updatedAt: 5_000)
+        let tFailedOld = makeTask(id: "failed-old", state: .failed, updatedAt: 2_000)
+        let tWorkingOld = makeTask(id: "working-old", state: .working, updatedAt: 1_500)
+        let tWaitingNew = makeTask(id: "waiting-new", state: .waiting, updatedAt: 3_000)
+        let tLaunchingMid = makeTask(id: "launching-mid", state: .launching, updatedAt: 2_500)
+        let tIdle = makeTask(id: "idle-older", state: .idle, updatedAt: 1_200)
+
+        PoolReducer.setTasks(
+            state: &state,
+            tasks: [tExitedNew, tFailedOld, tWorkingOld, tWaitingNew, tLaunchingMid, tIdle]
+        )
+
+        XCTAssertEqual(
+            state.tasks.map(\.id),
+            ["waiting-new", "launching-mid", "working-old", "idle-older", "exited-new", "failed-old"]
+        )
+
+        // Cap at 100 tasks: 120 tasks -> 100 kept (all active + newest inactive)
+        var many: [TaskRecord] = []
+        for i in 0..<120 {
+            let isActive = i < 40
+            many.append(
+                makeTask(
+                    id: String(format: "t-%03d", i),
+                    state: isActive ? .working : .exited,
+                    updatedAt: UInt64(10_000 + i)
+                )
+            )
+        }
+        PoolReducer.setTasks(state: &state, tasks: many)
+        XCTAssertEqual(state.tasks.count, PoolState.maxTrackedTasks)
+        // First 40 should be the active tasks (t-039 down to t-000)
+        XCTAssertEqual(state.tasks.first?.id, "t-039")
+        XCTAssertEqual(state.tasks[39].id, "t-000")
+        // Next 60 should be the newest inactive tasks (t-119 down to t-060)
+        XCTAssertEqual(state.tasks[40].id, "t-119")
+        XCTAssertEqual(state.tasks.last?.id, "t-060")
+    }
+
+    func testTaskUpdatedRemovedAndProjectsReducer() {
+        var state = PoolState()
+        _ = PoolReducer.reduce(
+            state: &state,
+            event: .snapshot(PoolSnapshot(generatedAtSecs: 1_000)),
+            nowSecs: 1_000
+        )
+
+        let t1 = makeTask(id: "t1", state: .launching, updatedAt: 1_001)
+        let intents1 = PoolReducer.reduce(state: &state, event: .taskUpdated(t1), nowSecs: 1_001)
+        XCTAssertTrue(intents1.isEmpty)
+        XCTAssertEqual(state.tasks, [t1])
+
+        let t2 = makeTask(id: "t2", state: .working, updatedAt: 1_005)
+        _ = PoolReducer.reduce(state: &state, event: .taskUpdated(t2), nowSecs: 1_005)
+        XCTAssertEqual(state.tasks.map(\.id), ["t2", "t1"])
+
+        // Upsert t1 to exited: moves after active t2 even with higher timestamp
+        let t1Exited = makeTask(id: "t1", state: .exited, updatedAt: 1_020)
+        _ = PoolReducer.reduce(state: &state, event: .taskUpdated(t1Exited), nowSecs: 1_020)
+        XCTAssertEqual(state.tasks.map(\.id), ["t2", "t1"])
+        XCTAssertEqual(state.tasks.last?.state, .exited)
+
+        // Remove t2
+        let removeIntents = PoolReducer.reduce(state: &state, event: .taskRemoved(taskId: "t2"), nowSecs: 1_025)
+        XCTAssertTrue(removeIntents.isEmpty)
+        XCTAssertEqual(state.tasks.map(\.id), ["t1"])
+
+        // Removing missing ID is a safe no-op
+        _ = PoolReducer.reduce(state: &state, event: .taskRemoved(taskId: "missing"), nowSecs: 1_026)
+        XCTAssertEqual(state.tasks.map(\.id), ["t1"])
+
+        // Projects sorting: active Rex sessions first, then alphabetical
+        PoolReducer.setProjects(
+            state: &state,
+            projects: [
+                ProjectInfo(name: "zeta", path: "/Users/dev/src/zeta", activeRexSession: false),
+                ProjectInfo(name: "vapor", path: "/Users/dev/src/vapor", activeRexSession: true),
+                ProjectInfo(name: "alpha", path: "/Users/dev/src/alpha", activeRexSession: false),
+                ProjectInfo(name: "rex", path: "/Users/dev/src/rex", activeRexSession: true),
+            ]
+        )
+        XCTAssertEqual(state.projects.map(\.name), ["rex", "vapor", "alpha", "zeta"])
+    }
+
+    func testTaskUpdatedMonotonicityGuardRejectsStaleUpdates() {
+        var state = PoolState()
+        let newer = makeTask(id: "t1", state: .working, updatedAt: 2_000)
+        _ = PoolReducer.reduce(state: &state, event: .taskUpdated(newer), nowSecs: 2_000)
+        XCTAssertEqual(state.tasks.first?.state, .working)
+        XCTAssertEqual(state.tasks.first?.updatedAtSecs, 2_000)
+
+        // Out-of-order stale update must be ignored
+        let stale = makeTask(id: "t1", state: .launching, updatedAt: 1_999)
+        let staleIntents = PoolReducer.reduce(state: &state, event: .taskUpdated(stale), nowSecs: 2_001)
+        XCTAssertTrue(staleIntents.isEmpty)
+        XCTAssertEqual(state.tasks.first?.state, .working)
+        XCTAssertEqual(state.tasks.first?.updatedAtSecs, 2_000)
+
+        // Equal timestamp update is accepted (latest same-second state transition)
+        let sameSecond = makeTask(id: "t1", state: .waiting, updatedAt: 2_000)
+        _ = PoolReducer.reduce(state: &state, event: .taskUpdated(sameSecond), nowSecs: 2_002)
+        XCTAssertEqual(state.tasks.first?.state, .waiting)
+
+        // Strictly newer timestamp update is accepted
+        let finished = makeTask(id: "t1", state: .exited, updatedAt: 2_050)
+        _ = PoolReducer.reduce(state: &state, event: .taskUpdated(finished), nowSecs: 2_050)
+        XCTAssertEqual(state.tasks.first?.state, .exited)
+        XCTAssertEqual(state.tasks.first?.updatedAtSecs, 2_050)
+    }
+
+    func testProjectInfoIdUsesPath() {
+        let p1 = ProjectInfo(name: "app", path: "/Users/dev/work/app", activeRexSession: true)
+        let p2 = ProjectInfo(name: "app", path: "/Users/dev/personal/app", activeRexSession: false)
+        XCTAssertEqual(p1.id, "/Users/dev/work/app")
+        XCTAssertEqual(p2.id, "/Users/dev/personal/app")
+        XCTAssertNotEqual(p1.id, p2.id)
+    }
+
+    func testRexFocusHelperAppleScriptEscaping() {
+        XCTAssertEqual(
+            RexFocusHelper.appleScriptCommand(sessionLabel: "vapor"),
+            #"tell application "Rex" to show "vapor""#
+        )
+        XCTAssertEqual(
+            RexFocusHelper.appleScriptCommand(sessionLabel: #"proj "quoted" \ path"#),
+            #"tell application "Rex" to show "proj \"quoted\" \\ path""#
+        )
+        XCTAssertEqual(
+            RexFocusHelper.appleScriptCommand(sessionLabel: "line1\nline2\rline3"),
+            #"tell application "Rex" to show "line1 line2 line3""#
+        )
+        XCTAssertEqual(
+            RexFocusHelper.appleScriptCommand(sessionLabel: "a\0b\u{2028}c\u{2029}d"),
+            #"tell application "Rex" to show "abcd""#
+        )
     }
 }

@@ -10,6 +10,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
     private var updaterController: SPUStandardUpdaterController?
+    private var globalHotkey: GlobalHotkey?
+    private var escapeKeyMonitor: Any?
 
     static func main() {
         let app = NSApplication.shared
@@ -44,7 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         updateStatusIcon(for: store.state.statusBadge)
 
         let pop = NSPopover()
-        pop.contentSize = NSSize(width: 360, height: 460)
+        pop.contentSize = NSSize(width: 370, height: 480)
         pop.behavior = .transient
         pop.delegate = self
         pop.contentViewController = NSHostingController(
@@ -66,6 +68,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             self?.updateStatusIcon(for: badge)
         }
         store.start()
+
+        globalHotkey = GlobalHotkey { [weak self] in
+            self?.handleGlobalHotkey()
+        }
+
+        escapeKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self,
+                  event.keyCode == 53,
+                  let popover = self.popover,
+                  popover.isShown,
+                  let popoverWindow = popover.contentViewController?.view.window,
+                  event.window === popoverWindow else {
+                return event
+            }
+            if (event.window?.firstResponder as? NSTextView)?.hasMarkedText() == true {
+                return event
+            }
+            if self.store.page != .pool {
+                self.store.page = .pool
+            } else {
+                popover.performClose(nil)
+            }
+            return nil
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        globalHotkey?.unregister()
+        globalHotkey = nil
+        if let escapeKeyMonitor {
+            NSEvent.removeMonitor(escapeKeyMonitor)
+            self.escapeKeyMonitor = nil
+        }
+    }
+
+    private func handleGlobalHotkey() {
+        guard let popover else { return }
+        if popover.isShown && NSApplication.shared.isActive {
+            popover.performClose(nil)
+            return
+        }
+        store.page = .pool
+        showPopover(focusPrompt: true)
     }
 
     @objc private func togglePopover(_ sender: AnyObject?) {
@@ -73,16 +118,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if popover.isShown {
             popover.performClose(sender)
         } else {
-            showPopover()
+            showPopover(focusPrompt: false)
         }
     }
 
-    private func showPopover() {
+    private func showPopover(focusPrompt: Bool = false) {
         guard let popover, let button = statusItem?.button else { return }
+        NSApplication.shared.activate(ignoringOtherApps: true)
         if !popover.isShown {
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         }
-        popover.contentViewController?.view.window?.makeKey()
+        popover.contentViewController?.view.window?.makeKeyAndOrderFront(nil)
+        if focusPrompt {
+            store.shouldFocusPrompt = true
+        }
     }
 
     private func loadMenuBarIcon(attention: Bool) -> NSImage? {
@@ -177,7 +226,7 @@ private struct PopoverRootView: View {
                 )
             }
         }
-        .frame(width: 360)
+        .frame(width: 370)
         .frame(maxHeight: 520)
     }
 }

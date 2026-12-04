@@ -232,6 +232,8 @@ public struct NotificationPolicy: Equatable, Sendable {
              .usageObserved,
              .sessionStarted,
              .sessionEnded,
+             .taskUpdated,
+             .taskRemoved,
              .unknown:
             return nil
         }
@@ -282,10 +284,13 @@ public struct ActivityEntry: Identifiable, Equatable, Hashable, Sendable {
 /// Complete client-side projection of the `vapord` pool state.
 public struct PoolState: Equatable, Sendable {
     public static let maxRecentActivity = 50
+    public static let maxTrackedTasks = 100
 
     public var connection: ConnectionState
     public var accounts: [AccountRecord]
     public var leases: [Lease]
+    public var tasks: [TaskRecord]
+    public var projects: [ProjectInfo]
     public var metadata: [String: String]
     public var lastSnapshotAtSecs: UInt64?
     public var recentActivity: [ActivityEntry]
@@ -295,6 +300,8 @@ public struct PoolState: Equatable, Sendable {
         connection: ConnectionState = .disconnected,
         accounts: [AccountRecord] = [],
         leases: [Lease] = [],
+        tasks: [TaskRecord] = [],
+        projects: [ProjectInfo] = [],
         metadata: [String: String] = [:],
         lastSnapshotAtSecs: UInt64? = nil,
         recentActivity: [ActivityEntry] = [],
@@ -303,6 +310,8 @@ public struct PoolState: Equatable, Sendable {
         self.connection = connection
         self.accounts = accounts
         self.leases = leases
+        self.tasks = tasks
+        self.projects = projects
         self.metadata = metadata
         self.lastSnapshotAtSecs = lastSnapshotAtSecs
         self.recentActivity = recentActivity
@@ -351,6 +360,63 @@ public enum PoolReducer {
         let delay = ReconnectBackoff.delay(forAttempt: attempt)
         state.connection = .reconnecting(attempt: max(1, attempt), nextRetrySecs: delay)
         return delay
+    }
+
+    /// Replaces the tracked task list with deterministic sorting and cap (`maxTrackedTasks`).
+    public static func setTasks(state: inout PoolState, tasks: [TaskRecord]) {
+        var dedupedById: [String: TaskRecord] = [:]
+        dedupedById.reserveCapacity(tasks.count)
+        for task in tasks {
+            if let existing = dedupedById[task.id] {
+                if task.updatedAtSecs >= existing.updatedAtSecs {
+                    dedupedById[task.id] = task
+                }
+            } else {
+                dedupedById[task.id] = task
+            }
+        }
+        state.tasks = sortAndCapTasks(Array(dedupedById.values))
+    }
+
+    /// Replaces the known project list, ordering active Rex sessions first then alphabetically.
+    public static func setProjects(state: inout PoolState, projects: [ProjectInfo]) {
+        state.projects = projects.sorted { lhs, rhs in
+            if lhs.activeRexSession != rhs.activeRexSession {
+                return lhs.activeRexSession && !rhs.activeRexSession
+            }
+            let cmp = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
+            if cmp != .orderedSame {
+                return cmp == .orderedAscending
+            }
+            return lhs.path < rhs.path
+        }
+    }
+
+    /// Deterministically sorts tasks: active tasks first (`updatedAtSecs` desc), then
+    /// exited/failed tasks (`updatedAtSecs` desc), tie-breaking by `createdAtSecs` desc and `id` asc,
+    /// capped at `limit`.
+    public static func sortAndCapTasks(
+        _ tasks: [TaskRecord],
+        limit: Int = PoolState.maxTrackedTasks
+    ) -> [TaskRecord] {
+        let sorted = tasks.sorted { lhs, rhs in
+            let lhsActive = lhs.state.isActive
+            let rhsActive = rhs.state.isActive
+            if lhsActive != rhsActive {
+                return lhsActive && !rhsActive
+            }
+            if lhs.updatedAtSecs != rhs.updatedAtSecs {
+                return lhs.updatedAtSecs > rhs.updatedAtSecs
+            }
+            if lhs.createdAtSecs != rhs.createdAtSecs {
+                return lhs.createdAtSecs > rhs.createdAtSecs
+            }
+            return lhs.id < rhs.id
+        }
+        guard limit >= 0, sorted.count > limit else {
+            return sorted
+        }
+        return Array(sorted.prefix(limit))
     }
 
     /// Reduces a single `PoolEvent` into `state` and returns any notifications to emit.
@@ -466,6 +532,22 @@ public enum PoolReducer {
                 )
             )
 
+        case .taskUpdated(let task):
+            if let idx = state.tasks.firstIndex(where: { $0.id == task.id }) {
+                guard task.updatedAtSecs >= state.tasks[idx].updatedAtSecs else {
+                    return []
+                }
+                state.tasks[idx] = task
+            } else {
+                state.tasks.append(task)
+            }
+            state.tasks = sortAndCapTasks(state.tasks)
+            return []
+
+        case .taskRemoved(let taskId):
+            state.tasks.removeAll { $0.id == taskId }
+            return []
+
         case .unknown:
             return []
         }
@@ -488,5 +570,22 @@ public enum PoolReducer {
         if state.recentActivity.count > PoolState.maxRecentActivity {
             state.recentActivity.removeLast(state.recentActivity.count - PoolState.maxRecentActivity)
         }
+    }
+}
+
+/// Pure helper for constructing safe AppleScript commands to focus a Rex session window.
+public enum RexFocusHelper {
+    /// Escapes `sessionLabel` for an AppleScript double-quoted string literal and returns
+    /// `tell application "Rex" to show "<escaped>"`.
+    public static func appleScriptCommand(sessionLabel: String) -> String {
+        let escaped = sessionLabel
+            .replacingOccurrences(of: "\0", with: "")
+            .replacingOccurrences(of: "\u{2028}", with: "")
+            .replacingOccurrences(of: "\u{2029}", with: "")
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+        return "tell application \"Rex\" to show \"\(escaped)\""
     }
 }

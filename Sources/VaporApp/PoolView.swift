@@ -3,7 +3,8 @@ import SwiftUI
 import VaporMacCore
 
 struct PoolView: View {
-    let store: PoolStore
+    @Bindable var store: PoolStore
+    @FocusState private var isPromptFocused: Bool
     @State private var pendingForceRemove: (id: String, activeSessions: UInt32)?
     @State private var copiedInstall = false
 
@@ -38,7 +39,22 @@ struct PoolView: View {
                 }
             }
 
+            if isConnected {
+                quickDispatchBar
+                Divider()
+                tabPicker
+            }
+
             content
+        }
+        .onChange(of: store.shouldFocusPrompt) { _, _ in
+            focusPromptIfNeeded()
+        }
+        .onChange(of: isConnected) { _, _ in
+            focusPromptIfNeeded()
+        }
+        .onAppear {
+            focusPromptIfNeeded()
         }
     }
 
@@ -85,11 +101,164 @@ struct PoolView: View {
         .padding(.vertical, 10)
     }
 
+    private var quickDispatchBar: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            TextField(
+                "Dispatch a task to Rex… (⌘↵)",
+                text: $store.dispatchPrompt,
+                axis: .vertical
+            )
+            .textFieldStyle(.plain)
+            .font(.subheadline)
+            .lineLimit(1...3)
+            .focused($isPromptFocused)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 7))
+            .onKeyPress(keys: [.return]) { press in
+                if press.modifiers.contains(.command) {
+                    submitDispatch()
+                    return .handled
+                }
+                return .ignored
+            }
+
+            HStack(spacing: 6) {
+                Menu {
+                    Button {
+                        store.selectedProject = nil
+                    } label: {
+                        if store.selectedProject == nil {
+                            Label("Auto", systemImage: "checkmark")
+                        } else {
+                            Text("Auto")
+                        }
+                    }
+
+                    if !store.state.projects.isEmpty {
+                        Divider()
+                        ForEach(store.state.projects) { project in
+                            Button {
+                                store.selectedProject = project.name
+                            } label: {
+                                let label = project.activeRexSession ? "\(project.name) (Rex)" : project.name
+                                if store.selectedProject == project.name {
+                                    Label(label, systemImage: "checkmark")
+                                } else {
+                                    Text(label)
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "folder")
+                            .font(.caption2)
+                        Text(store.selectedProject ?? "Auto")
+                            .font(.caption2.weight(.medium))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(.secondary.opacity(0.14), in: Capsule())
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+
+                Menu {
+                    ForEach([ProviderKind.claude, .codex], id: \.rawValue) { provider in
+                        Button {
+                            store.selectedProvider = provider
+                        } label: {
+                            if store.selectedProvider == provider {
+                                Label(provider.displayName, systemImage: "checkmark")
+                            } else {
+                                Text(provider.displayName)
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(store.selectedProvider.displayName)
+                            .font(.caption2.weight(.medium))
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(.secondary.opacity(0.14), in: Capsule())
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+
+                Spacer()
+
+                Button {
+                    submitDispatch()
+                } label: {
+                    Label("Send", systemImage: "arrow.up.circle.fill")
+                        .labelStyle(.iconOnly)
+                        .font(.title3)
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(canDispatch ? Color.accentColor : Color.secondary.opacity(0.4))
+                .disabled(!canDispatch)
+                .keyboardShortcut(.return, modifiers: .command)
+                .help("Dispatch task (⌘↵)")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
+    private var tabPicker: some View {
+        let activeCount = store.state.tasks.filter { $0.state.isActive }.count
+        let tasksTitle = activeCount > 0 ? "Tasks (\(activeCount))" : "Tasks"
+
+        return Picker("", selection: $store.selectedTab) {
+            Text(tasksTitle).tag(MainTab.tasks)
+            Text("Pool").tag(MainTab.pool)
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .padding(.horizontal, 12)
+        .padding(.top, 8)
+        .padding(.bottom, 4)
+    }
+
+    private var canDispatch: Bool {
+        !store.isBusy && !store.dispatchPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func focusPromptIfNeeded() {
+        guard store.shouldFocusPrompt, isConnected else { return }
+        Task { @MainActor in
+            await Task.yield()
+            isPromptFocused = true
+            store.shouldFocusPrompt = false
+        }
+    }
+
+    private func submitDispatch() {
+        guard canDispatch else { return }
+        Task { await store.dispatchTask() }
+    }
+
     @ViewBuilder
     private var content: some View {
         if !isConnected {
             disconnectedCard
-        } else if store.state.accounts.isEmpty {
+        } else {
+            switch store.selectedTab {
+            case .tasks:
+                TasksView(store: store)
+            case .pool:
+                poolContent
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var poolContent: some View {
+        if store.state.accounts.isEmpty {
             emptyPoolCard
         } else {
             ScrollView {
