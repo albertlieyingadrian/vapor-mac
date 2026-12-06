@@ -46,7 +46,7 @@ jobs:
       - name: Check actual extraction and default query execution
         run: |
           python3 - <<'PY'
-          import json, os, pathlib, zipfile
+          import collections, json, os, pathlib, urllib.parse, zipfile
 
           temp = pathlib.Path(os.environ["RUNNER_TEMP"])
           archives = list((temp/"bounded-codeql").rglob("src.zip"))
@@ -64,4 +64,28 @@ jobs:
           queries = {rule["id"] for run in runs for tool in [run["tool"]["driver"], *run["tool"].get("extensions", [])] for rule in tool.get("rules", [])}
           assert queries, "No CodeQL queries recorded in the output"
           print(f"{len(queries)} rule descriptors in the local SARIF.")
+          diagnostics = collections.Counter()
+          extracted_files = set()
+          for run in runs:
+              for invocation in run.get("invocations", []):
+                  assert invocation.get("executionSuccessful") is True
+                  for note in invocation.get("toolExecutionNotifications", []):
+                      kind = note.get("descriptor", {}).get("id")
+                      if kind not in ("swift/diagnostics/extraction-errors", "swift/diagnostics/successfully-extracted-files"):
+                          continue
+                      for location in note.get("locations", []):
+                          artifact = location["physicalLocation"]["artifactLocation"]
+                          path = urllib.parse.unquote(artifact.get("uri", "")).removeprefix("file://")
+                          if kind == "swift/diagnostics/successfully-extracted-files":
+                              extracted_files.add(path)
+                          elif any(path.startswith(target+"/") for target in targets):
+                              diagnostics[path] += 1
+          print(f"Typed extraction diagnostics by shipping source: {json.dumps(dict(sorted(diagnostics.items())))}")
+          print(f"Total listed shipping diagnostics: {sum(diagnostics.values())}")
+          print(f"ExtractedFiles.ql reported {len(extracted_files)} unique source paths.")
+          for target in targets:
+              for src in pathlib.Path(target).rglob("*.swift"):
+                  assert any(p == src.as_posix() or p.endswith("/"+src.as_posix()) for p in extracted_files), src
+          print(f"Default security results: {sum(len(run['results']) for run in runs)}")
+
           PY
