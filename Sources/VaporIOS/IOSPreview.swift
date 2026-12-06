@@ -6,6 +6,8 @@ import VaporMacCore
 enum IOSPreviewScenario: String, CaseIterable {
     case onboarding
     case tasks
+    case missionDetail = "mission-detail"
+    case missionRecovery = "mission-recovery"
     case sessionDetail = "session-detail"
     case voiceComposer = "voice-composer"
     case composerKeyboard = "composer-keyboard"
@@ -89,10 +91,13 @@ enum IOSPreview {
         }
     }
 
-    static func writeCheckpoint(_ store: IOSPoolStore, voiceComposerReady: Bool? = nil, forumReady: Bool? = nil) {
+    static func writeCheckpoint(_ store: IOSPoolStore, voiceComposerReady: Bool? = nil, forumReady: Bool? = nil, missionReady: Bool? = nil) {
         guard let scenario = IOSPreviewScenario.current else { return }
         let valid: Bool
         switch scenario {
+        case .missionDetail, .missionRecovery:
+            guard let missionReady else { return }
+            valid = missionReady && store.selectedTab == .tasks && store.state.selectedHostId == "studio"
         case .offlineForumEdit, .offlineForumReopened:
             guard let forumReady else { return }
             valid = forumReady && store.selectedTab == .forum && store.isSignedIn

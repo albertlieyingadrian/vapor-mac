@@ -470,6 +470,16 @@
           "action": "Begin a new synthetic device approval.",
           "expect": "The short confirmation code, browser action and Cancel fit the phone.",
           "image": "06-ios-device-approval.png"
+        },
+        {
+          "action": "Inspect the onboarding Mission on Mac Studio.",
+          "expect": "The saved standing brief, project, current balance, daily allowance, pass estimate and linked Forum wake are visible.",
+          "image": "12-ios-mission-detail.png"
+        },
+        {
+          "action": "Return to the same Mission after the host disconnects before acknowledging Pause.",
+          "expect": "The pending change offers Retry the same change. The last confirmed ledger revision stays visible.",
+          "image": "13-ios-mission-recovery.png"
         }
       ],
       "run": [
@@ -486,7 +496,37 @@
         "scripts/replay-ios.sh",
         "Sources/VaporIOS/IOSPromptEditor.swift",
         "Sources/VaporIOS/IOSForumPage.swift",
-        "Sources/VaporMacCore/PairedOfflineWorkspace.swift"
+        "Sources/VaporMacCore/PairedOfflineWorkspace.swift",
+        "Sources/VaporUI/VaporMissionWorkspace.swift",
+        "Sources/VaporUI/MissionJourneyView.swift"
+      ]
+    },
+    "missions": {
+      "title": "Inspect a Mission and recover an unconfirmed change",
+      "start": "macOS 14+, full Xcode and the mac-ui host-run lane. Actual shared Mission views render a synthetic host ledger. MissionWireTests verify request identity and scope.",
+      "steps": [
+        {
+          "action": "Inspect the onboarding Mission on Mac Studio.",
+          "expect": "The saved standing brief, project, current balance, daily allowance, pass estimate and linked Forum wake are visible.",
+          "image": "50-mission-detail.png"
+        },
+        {
+          "action": "Return to the same Mission after the host disconnects before acknowledging Pause.",
+          "expect": "The pending change offers Retry the same change. The last confirmed ledger revision stays visible.",
+          "image": "51-mission-retry.png"
+        }
+      ],
+      "run": [
+        "bash",
+        "scripts/replay-home.sh"
+      ],
+      "sources": [
+        "Sources/VaporUI/VaporMissionWorkspace.swift",
+        "Sources/VaporUI/MissionWorkspaceModel.swift",
+        "Sources/VaporUI/MissionJourneyView.swift",
+        "Sources/VaporMacCore/Missions.swift",
+        "Tests/VaporMacCoreTests/MissionWireTests.swift",
+        "Tests/VaporAppTests/MissionRecoveryTests.swift"
       ]
     }
   }

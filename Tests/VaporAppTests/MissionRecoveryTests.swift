@@ -1,0 +1,209 @@
+import Foundation
+import XCTest
+import VaporMacCore
+@testable import VaporUI
+
+private final class MissionTestProtocol: URLProtocol, @unchecked Sendable {
+    final class Host: @unchecked Sendable {
+        private let lock = NSLock()
+        private var writes: [Data] = []
+        private var revision = 2
+        private var grants = 0
+        private var pageLimit: Int?
+        private var explicitCursor = true
+        private var requests: [(Int, String?)] = []
+
+        func paging(maximum: Int, explicit: Bool) {
+            lock.withLock { pageLimit = maximum; explicitCursor = explicit; requests = [] }
+        }
+        func seenLimits() -> [Int] { lock.withLock { requests.map(\.0) } }
+        func seenCursors() -> [String?] { lock.withLock { requests.map(\.1) } }
+
+        func reset() { lock.withLock { writes = []; revision = 2; grants = 0; pageLimit = nil; requests = [] } }
+        func evidence() -> ([Data], Int) { lock.withLock { (writes, grants) } }
+
+        func respond(_ request: URLRequest) throws -> (Int, Data) {
+            try lock.withLock {
+                guard let url = request.url, URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains(
+                    URLQueryItem(name: "host_id", value: "studio")) == true else { throw VaporClientError.invalidURL }
+                func row() -> [String: Any] {
+                    ["id":"welcome", "host":"studio", "revision":revision, "status":"active",
+                     "balance_microfuel": 100 + 10 * grants, "pending_wake":false, "goals":[],
+                     "brief":["title":"Review onboarding", "project":"app", "cwd":"/work/app", "instructions":"Check the welcome screen.",
+                              "work_class":"taste", "daily_microfuel":10, "estimate_microfuel":10, "capacity_microfuel":150, "wake":["kind":"manual"]]]
+                }
+                if let pageLimit {
+                    let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+                    let after = query.first { $0.name == "after" }?.value
+                    let limit = Int(query.first { $0.name == "limit" }?.value ?? "") ?? -1
+                    requests.append((limit, after))
+                    guard limit <= pageLimit else { return (413, Data()) }
+                    let next = after == nil ? "m1" : "m2"
+                    let isHistory = url.lastPathComponent == "passes"
+                    var mission = row()
+                    mission["id"] = next
+                    let pass: [String:Any] = ["id":next, "mission_id":"welcome", "started_at_secs":4, "reserved_microfuel":10,
+                                              "launch_claimed":false, "estimated_settlement":false, "routes":[]]
+                    var payload: [String:Any] = ["host":"studio", isHistory ? "passes" : "missions":after == "m2" ? [] : [isHistory ? pass : mission]]
+                    if explicitCursor { payload["next_cursor"] = after == nil ? next as Any : NSNull() }
+                    return (200, try JSONSerialization.data(withJSONObject: payload))
+                }
+                let result: Any
+                switch url.lastPathComponent {
+                case "missions": result = ["host":"studio", "missions":[row()]]
+                case "welcome": result = row()
+                case "passes": result = ["host":"studio", "passes":[]]
+                case "commands":
+                    let body: Data
+                    if let data = request.httpBody { body = data }
+                    else if let stream = request.httpBodyStream {
+                        stream.open()
+                        defer { stream.close() }
+                        var bytes = [UInt8](repeating: 0, count: 4096)
+                        var data = Data()
+                        while true {
+                            let count = stream.read(&bytes, maxLength: bytes.count)
+                            guard count >= 0 else { throw URLError(.networkConnectionLost) }
+                            if count == 0 { break }
+                            data.append(contentsOf: bytes.prefix(count))
+                        }
+                        body = data
+                    } else { throw URLError(.badURL) }
+                    let input = try JSONSerialization.jsonObject(with: body) as? [String: Any]
+                    guard input?["expected_revision"] as? Int == 2, input?["mission_id"] as? String == "welcome",
+                          (input?["action"] as? [String:Any])?["kind"] as? String == "grant" else { throw URLError(.badURL) }
+                    if writes.isEmpty {
+                        writes.append(body)
+                        grants += 1
+                        revision += 1
+                        throw URLError(.networkConnectionLost)
+                    }
+                    guard writes.first == body else { return (409, Data()) }
+                    writes.append(body)
+                    result = row()
+                default: return (404, Data())
+                }
+                return (200, try JSONSerialization.data(withJSONObject: result))
+            }
+        }
+    }
+
+    static let host = Host()
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        do {
+            let (status, bytes) = try Self.host.respond(request)
+            let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: ["Content-Type":"application/json"])!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: bytes)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch { client?.urlProtocol(self, didFailWithError: error) }
+    }
+    override func stopLoading() {}
+}
+
+@MainActor
+final class MissionRecoveryTests: XCTestCase {
+    func testLostAcknowledgementReopensAndRetriesOriginalGrant() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        MissionTestProtocol.host.reset()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MissionTestProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let client = VaporClient(mode: .local(.defaultLocal), session: session)
+        let journal = MissionCommandJournal(root: root)
+        let first = MissionWorkspaceModel(client: client, host: "studio", journal: journal)
+        try await first.open("welcome")
+        first.issue(.init(.grant, microfuel: 10))
+        try await finish(first)
+        XCTAssertNotNil(first.pending)
+        XCTAssertNotNil(first.alert)
+        let second = MissionWorkspaceModel(client: client, host: "studio", journal: MissionCommandJournal(root: root))
+        try await second.list()
+        XCTAssertEqual(second.pending, first.pending)
+        second.retry()
+        try await finish(second)
+        let (writes, grants) = MissionTestProtocol.host.evidence()
+        XCTAssertEqual(writes.count, 2)
+        XCTAssertEqual(writes.first, writes.last)
+        XCTAssertEqual(grants, 1)
+        XCTAssertNil(second.pending)
+        XCTAssertNil(second.alert)
+        XCTAssertEqual(second.current?.revision, 3)
+        XCTAssertEqual(second.current?.balanceMicrofuel, 110)
+    }
+
+    func testShortModernAndLegacyPagesRetryAtTheSameCursor() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MissionTestProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let client = VaporClient(mode: .local(.defaultLocal), session: session)
+        let server = MissionTestProtocol.host
+        defer { server.reset() }
+        server.paging(maximum: 5, explicit: true)
+        let first = try await client.missions(host: "studio")
+        XCTAssertEqual(first.missions.map(\.id), ["m1"])
+        XCTAssertEqual(first.nextCursor, "m1")
+        XCTAssertEqual(server.seenLimits(), [20, 10, 5])
+        XCTAssertEqual(server.seenCursors(), [nil, nil, nil])
+        let last = try await client.missions(host: "studio", after: first.nextCursor)
+        XCTAssertEqual(last.missions.map(\.id), ["m2"])
+        XCTAssertNil(last.nextCursor)
+        XCTAssertEqual(Array(server.seenCursors().suffix(3)), ["m1", "m1", "m1"])
+
+        server.paging(maximum: 1, explicit: false)
+        let older = try await client.missionPasses(host: "studio", mission: "welcome")
+        XCTAssertEqual(older.passes.map(\.id), ["m1"])
+        XCTAssertEqual(older.nextCursor, "m1")
+        XCTAssertEqual(server.seenLimits(), [20, 10, 5, 2, 1])
+        let second = try await client.missionPasses(host: "studio", mission: "welcome", after: older.nextCursor)
+        XCTAssertEqual(second.nextCursor, "m2")
+        let end = try await client.missionPasses(host: "studio", mission: "welcome", after: second.nextCursor)
+        XCTAssertNil(end.nextCursor)
+        XCTAssertTrue(end.passes.isEmpty)
+
+        server.paging(maximum: 0, explicit: true)
+        do {
+            _ = try await client.missions(host: "studio", after: "m1")
+            XCTFail("Should report an oversized individual record")
+        } catch VaporClientError.httpError(let status, let message) {
+            XCTAssertEqual(status, 413)
+            XCTAssertTrue(message.contains("owning host"))
+        }
+        XCTAssertEqual(server.seenCursors(), Array(repeating: "m1", count: 5))
+    }
+
+    func testEditingPreservesSpareCapacityScopeAndSourceSession() throws {
+        let json = #"""
+        {"id":"welcome","host":"studio","revision":2,"status":"active","balance_microfuel":400,"goals":[],"pending_wake":false,
+        "funding_pool":"design","brief":{"title":"Welcome","instructions":"Review the first session.","project":"app","cwd":"/work/app",
+        "work_class":"taste","source_task_id":"task-14","daily_microfuel":40,"capacity_microfuel":80,"estimate_microfuel":15,
+        "spare_capacity":{"interactive_reserve_microfuel":120,"within_secs":3600},"wake":{"kind":"event","key":"design-review"}}}
+        """#
+        let record = try MissionWire.decode(VaporMission.self, from: Data(json.utf8))
+        var edit = MissionDraft(record: record)
+        XCTAssertEqual(try edit.brief(), record.brief)
+        edit.title = "Watch the first five minutes"
+        let saved = try edit.brief()
+        XCTAssertEqual(saved.sourceTaskId, "task-14")
+        XCTAssertEqual(saved.spareCapacity, record.brief.spareCapacity)
+        XCTAssertEqual(saved.wake.key, "design-review")
+        XCTAssertEqual(saved.dailyMicrofuel, record.brief.dailyMicrofuel)
+        let session = TaskRecord(id: "task-22", prompt: "Check the checkout.", title: "Check checkout", provider: .codex,
+                                 cwd: "/work/shop", project: "shop", rexSession: "shop", state: .working, headline: "", createdAtSecs: 1, updatedAtSecs: 2)
+        let derived = MissionDraft(seed: session)
+        XCTAssertEqual(derived.sourceTaskId, session.id)
+        XCTAssertEqual(derived.cwd, session.cwd)
+        XCTAssertEqual(derived.instructions, session.prompt)
+    }
+
+    private func finish(_ model: MissionWorkspaceModel) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while model.busy && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(model.busy)
+    }
+}

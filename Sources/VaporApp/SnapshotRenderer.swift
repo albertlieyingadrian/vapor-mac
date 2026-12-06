@@ -461,6 +461,13 @@ enum SnapshotRenderer {
             try renderPNG(view: spec.makeView(), to: fileURL, size: spec.size)
             writtenPaths.append(fileURL.path)
         }
+        #if DEBUG
+        for (file, scene) in [("50-mission-detail.png", MissionJourneyView.Scene.detail), ("51-mission-retry.png", .recovery)] {
+            let url = dirURL.appendingPathComponent(file)
+            try renderPNG(view: MissionJourneyView(scene).preferredColorScheme(.dark), to: url, size: NSSize(width: 420, height: 680))
+            writtenPaths.append(url.path)
+        }
+        #endif
         writtenPaths.append(contentsOf: try renderMainWindowChrome(to: dirURL, baseNow: baseNow))
         return writtenPaths
     }

@@ -136,3 +136,7 @@ The visible scroll timing test uses 100 synthetic sessions in the real compact M
 ## Rust SDK parity
 
 Apple builds resolve the immutable Rust XCFramework pinned by `Resources/Builtins/app-core-release.json`. Run `python3 scripts/check-app-core-sdk.py --release` after any pin update to check the generated Swift bindings, surface tokens and redistributable notices against the same GitHub release.
+
+## Mission journeys
+
+Run the pinned `ra map` and `ra walk missions` through the same `mac-ui` placement as `main-window-sessions`. The shared Mission detail and unconfirmed-command views render a synthetic host ledger. The iPhone equivalents run in `ios-cloud-state-recovery` on the documented dedicated simulator runner. `MissionWireTests` covers exact fuel units, host and cursor validation, and stable retry identities. `VaporAppTests.MissionRecoveryTests` applies a synthetic grant, drops its acknowledgement, reopens the client and verifies that the original request returns the single grant.

@@ -2,6 +2,11 @@
 
 All notable changes to Vapor for Mac are documented in this file.
 
+## 0.12.0
+
+- Open Missions in Sessions to create a standing brief, set its fuel allowance and decide when it should return. Inspect each pass, answer a linked Forum question, pause work or add fuel on the owning host.
+- Preview model routing for a project and open an agent session to discuss your preferences on that host.
+
 ## 0.11.0
 
 - Browse sessions in a single column down to 360 points wide. Open a row to read its details and use Back to return to the list.
