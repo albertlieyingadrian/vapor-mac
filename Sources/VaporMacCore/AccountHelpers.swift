@@ -227,7 +227,7 @@ public enum AccountDisplayFormatter {
 public enum LocalDaemonDiscovery {
     /// The `vapor`/`vapord` release this app is built against. Its tag is immutable, so the
     /// installer script and the checksummed archive it fetches can't change under users.
-    public static let pinnedRelease = "v0.4.0"
+    public static let pinnedRelease = "v0.5.0"
     public static let installCommand = "curl -fsSL https://raw.githubusercontent.com/hraness/vapor/\(pinnedRelease)/scripts/install.sh | VAPOR_VERSION=\(pinnedRelease) sh"
 
     /// Self-deleting zsh script launched in Terminal.app to install `vapor` & `vapord`.
@@ -270,6 +270,29 @@ public enum LocalDaemonDiscovery {
             return true
         }
         return false
+    }
+}
+
+/// Fixed-path local `vapor` CLI binary discovery for scaffolding and ejecting extensions.
+public enum LocalVaporCLIDiscovery {
+    /// Ordered fixed candidate paths for a locally installed `vapor` CLI binary.
+    public static func candidatePaths(homeDirectory: String) -> [String] {
+        let normalizedHome = homeDirectory.hasSuffix("/")
+            ? String(homeDirectory.dropLast())
+            : homeDirectory
+        return [
+            "\(normalizedHome)/.local/bin/vapor",
+            "/opt/homebrew/bin/vapor",
+            "/usr/local/bin/vapor",
+        ]
+    }
+
+    /// Returns the first executable candidate path, or `nil` if none exist.
+    public static func findExecutable(
+        homeDirectory: String,
+        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
+    ) -> String? {
+        candidatePaths(homeDirectory: homeDirectory).first(where: isExecutable)
     }
 }
 

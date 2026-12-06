@@ -30,12 +30,19 @@ final class FloatingPanel: NSPanel {
 
 @main
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private let store = PoolStore()
     private let overlayCoordinator = VaporOverlayCoordinator()
     private var statusItem: NSStatusItem?
     private var panel: FloatingPanel?
     private var previousFrontmostApp: NSRunningApplication?
+    /// The last other app that was in front, so closing the main window can hand the
+    /// screen back to it instead of leaving this app in front with nothing to show.
+    private var lastOtherFrontmostApp: NSRunningApplication?
+    private var appActivationObserver: NSObjectProtocol?
+    private var inAppClickMonitor: Any?
+    private var lastNotificationClick = Date.distantPast
+    private var pendingReopen: DispatchWorkItem?
     /// Read from the bundle once; the badge changes far more often than the icon.
     private lazy var menuBarIcon: NSImage? = loadMenuBarIcon()
     private var shownBadge: PoolBadgeState?
@@ -50,9 +57,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// One physical click on the menu bar icon toggles the panel once.
     private var toggleGate = PanelToggleGate()
     private var isClosingPanel = false
+    private var mainWindowController: MainWindowController?
+    private var mainWindowDriver: MainWindowDriver?
 
     private static var isWindowMode: Bool {
         ProcessInfo.processInfo.environment["VAPOR_MAC_WINDOW_MODE"] == "1"
+    }
+
+    /// Opens the main window at launch, for the UI harness.
+    private static var opensMainWindowAtLaunch: Bool {
+        ProcessInfo.processInfo.environment["VAPOR_MAC_MAIN_WINDOW"] == "1"
     }
 
     private static func snapshotOutputDirectory(from arguments: [String]) -> String? {
@@ -131,7 +145,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         NotificationManager.shared.onNotificationClick = { [weak self] in
-            self?.showPanel(focusPrompt: false)
+            guard let self else { return }
+            // The click also reaches the app as a "reopen"; the panel is the answer to
+            // a notification, not the main window as well.
+            self.lastNotificationClick = Date()
+            self.pendingReopen?.cancel()
+            self.pendingReopen = nil
+            self.showPanel(focusPrompt: false)
+        }
+
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.processIdentifier != ProcessInfo.processInfo.processIdentifier
+        {
+            lastOtherFrontmostApp = front
+        }
+
+        appActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            MainActor.assumeIsolated {
+                guard let self, let app,
+                      app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+                self.lastOtherFrontmostApp = app
+            }
+        }
+
+        // The panel closes on a click anywhere else. Clicks in other apps come through
+        // the global monitor; a click in this app's own main window never does.
+        inAppClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            if let self, let panel = self.panel, panel.isVisible,
+               let window = event.window, window === self.mainWindowController?.window {
+                self.closePanel(reason: "click_main_window", restoreFocus: false)
+            }
+            return event
         }
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -154,12 +201,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         store.onBadgeChange = { [weak self] badge in
             self?.updateStatusIcon(for: badge)
         }
+        store.onOpenMainWindow = { [weak self] pane, taskId in
+            self?.showMainWindow(pane: pane, selecting: taskId)
+        }
         store.start()
 
         installDiagnosticsSignalHandler()
 
         if Self.isWindowMode {
             openDogfoodWindow()
+        }
+        if Self.opensMainWindowAtLaunch {
+            showMainWindow()
+            let environment = ProcessInfo.processInfo.environment
+            if let shot = environment["VAPOR_MAC_MAIN_WINDOW_SHOT"], !shot.isEmpty {
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(2.5))
+                    self?.mainWindowController?.writeEvidence(to: shot)
+                    // An unattended run may also drive the window with its own events.
+                    if let script = MainWindowDriver.scriptPath(in: environment),
+                       let self, let controller = self.mainWindowController {
+                        let driver = MainWindowDriver(
+                            controller: controller,
+                            store: self.store,
+                            outputDirectory: URL(fileURLWithPath: shot).deletingLastPathComponent()
+                        )
+                        self.mainWindowDriver = driver
+                        await driver.run(scriptAt: script)
+                    }
+                }
+            }
         }
 
         globalHotkey = GlobalHotkey { [weak self] in
@@ -194,6 +265,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // the prompt the prompt handles it itself; this covers focus being elsewhere
             // (after Tab, after a menu) so the footer's "Dispatch ⌘↩" is always true.
             let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+            if modifiers == [.command], event.charactersIgnoringModifiers?.lowercased() == "o" {
+                self.showMainWindow()
+                return nil
+            }
             if (event.keyCode == 36 || event.keyCode == 76), modifiers == [.command],
                self.store.page == .pool,
                !(event.window?.firstResponder is VaporComposerTextView)
@@ -213,6 +288,143 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return nil
         }
+    }
+
+    /// Opening the app again while it runs (Finder, Spotlight, the Dock) shows the main
+    /// window: the menu bar icon is already there for the panel.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        // A click on one of this app's notifications is delivered as a reopen too, before
+        // or after the click itself. Wait a moment so the two can be told apart.
+        guard Date().timeIntervalSince(lastNotificationClick) > 1 else { return false }
+        pendingReopen?.cancel()
+        let reopen = DispatchWorkItem { [weak self] in
+            self?.pendingReopen = nil
+            self?.showMainWindow()
+        }
+        pendingReopen = reopen
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: reopen)
+        return false
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    // MARK: - Main window
+
+    private func showMainWindow(pane: MainPane? = nil, selecting taskId: String? = nil) {
+        if !NSApp.isActive,
+           let front = NSWorkspace.shared.frontmostApplication,
+           front.processIdentifier != ProcessInfo.processInfo.processIdentifier
+        {
+            lastOtherFrontmostApp = front
+        }
+        // The panel gives way without handing focus back to the app behind it.
+        if panel?.isVisible == true {
+            closePanel(reason: "open_app", restoreFocus: false)
+        }
+        let controller = mainWindowController ?? MainWindowController(
+            store: store,
+            managesActivationPolicy: !Self.isWindowMode,
+            canCheckForUpdates: { [weak self] in self?.updaterController != nil },
+            onCheckForUpdates: { [weak self] in
+                NSApplication.shared.activate(ignoringOtherApps: true)
+                self?.updaterController?.checkForUpdates(nil)
+            },
+            onQuit: { NSApplication.shared.terminate(nil) }
+        )
+        controller.onClosed = { [weak self] in
+            self?.mainWindowDidClose()
+        }
+        mainWindowController = controller
+        controller.show(pane: pane, selecting: taskId)
+    }
+
+    /// With its window closed the app is a menu bar app again and has nothing in front.
+    /// Hand the screen back to the app the person was last in, as closing the panel does.
+    private func mainWindowDidClose() {
+        let statusWindow = statusItem?.button?.window
+        let otherWindowVisible = NSApp.windows.contains { win in
+            win.isVisible
+                && win !== panel
+                && win !== mainWindowController?.window
+                && win !== statusWindow
+                && (win.canBecomeKey || win.canBecomeMain)
+        }
+        guard NSApp.isActive, panel?.isVisible != true, !otherWindowVisible,
+              let app = lastOtherFrontmostApp, !app.isTerminated, !app.isHidden else { return }
+        NSApp.yieldActivation(to: app)
+        app.activate()
+    }
+
+    @objc func menuShowSettings(_ sender: Any?) { showMainWindow(pane: .settings) }
+    @objc func menuNewSession(_ sender: Any?) { showMainWindow(pane: .newSession) }
+    @objc func menuShowSessions(_ sender: Any?) { showMainWindow(pane: .sessions) }
+
+    @objc func menuFocusFilter(_ sender: Any?) {
+        showMainWindow()
+        mainWindowController?.model.focusFilter()
+    }
+
+    @objc func menuOpenBrowser(_ sender: Any?) {
+        Task { await store.openVaporBrowser() }
+    }
+
+    @objc func menuCheckForUpdates(_ sender: Any?) {
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        updaterController?.checkForUpdates(nil)
+    }
+
+    /// Command-W closes whichever of the app's windows has the keyboard; the panel has no
+    /// close button of its own for the system to press.
+    @objc func menuCloseWindow(_ sender: Any?) {
+        if let panel, panel.isVisible, panel.isKeyWindow {
+            closePanel(reason: "close_key")
+        } else {
+            NSApp.keyWindow?.performClose(sender)
+        }
+    }
+
+    /// Menu items are asked before their key equivalents fire, so this is also what
+    /// keeps Command-Delete and Command-R for a text field that is being typed in.
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        switch menuItem.action {
+        case #selector(menuOpenSelected(_:)):
+            return mainWindowController?.canPerform(.open) == true
+        case #selector(menuRenameSelected(_:)):
+            return mainWindowController?.canPerform(.rename) == true
+        case #selector(menuDismissSelected(_:)):
+            return mainWindowController?.canPerform(.dismiss) == true
+        case #selector(menuFocusFilter(_:)):
+            // From the panel this would close it and raise the window behind it.
+            return mainWindowController?.isKey == true
+        case #selector(menuCheckForUpdates(_:)):
+            return updaterController != nil
+        default:
+            return true
+        }
+    }
+
+    private var selectedSessionInMainWindow: TaskRecord? {
+        guard let controller = mainWindowController, controller.isKey, controller.model.pane == .sessions else {
+            return nil
+        }
+        return controller.model.selectedTask(store)
+    }
+
+    @objc func menuOpenSelected(_ sender: Any?) {
+        guard let task = selectedSessionInMainWindow, SessionActions.canOpenInRex(task) else { return }
+        Task { await store.focusTask(task) }
+    }
+
+    @objc func menuRenameSelected(_ sender: Any?) {
+        guard let task = selectedSessionInMainWindow else { return }
+        mainWindowController?.model.beginRename(task)
+    }
+
+    @objc func menuDismissSelected(_ sender: Any?) {
+        guard let task = selectedSessionInMainWindow else { return }
+        Task { await store.dismissTask(task) }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -290,6 +502,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func togglePanel(_ sender: AnyObject?) {
         guard let panel, !store.isChoosingFiles else { return }
         guard toggleGate.allow(at: ProcessInfo.processInfo.systemUptime) else { return }
+        // Option-click goes straight to the main window.
+        if NSApp.currentEvent?.modifierFlags.contains(.option) == true {
+            showMainWindow()
+            return
+        }
         if panel.isVisible {
             closePanel(reason: "icon")
         } else {
@@ -325,7 +542,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func closePanel(reason: String = "request") {
+    private func closePanel(reason: String = "request", restoreFocus: Bool = true) {
         if panel?.isVisible == true {
             store.recordPanelEvent("panel_closed", detail: reason)
         }
@@ -337,8 +554,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         store.setPopoverOpen(false)
         // The panel never activates Vapor, so the app the person was using is still
         // active, or they just clicked into another one. Hand focus back only if Vapor
-        // took it (a file chooser, an alert); otherwise this would steal it from them.
-        if NSApp.isActive, let prev = previousFrontmostApp, !prev.isTerminated {
+        // took it (a file chooser, an alert) and the main window is not up in front.
+        let mainWindowIsUp = mainWindowController?.isVisible == true && NSApp.isActive
+        if restoreFocus, NSApp.isActive, !mainWindowIsUp,
+           let prev = previousFrontmostApp, !prev.isTerminated
+        {
             prev.activate()
         }
         previousFrontmostApp = nil
@@ -468,6 +688,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         button.appearsDisabled = (badge == .offline)
         button.toolTip = description
         button.setAccessibilityLabel(description)
+
+        // The Dock icon, shown while the main window is open, carries the same count.
+        if case .needsYou(let count) = badge, count > 0 {
+            NSApp.dockTile.badgeLabel = TaskPresentation.badgeText(count: count)
+        } else {
+            NSApp.dockTile.badgeLabel = nil
+        }
 
         if case .needsYou(let count) = badge {
             button.imagePosition = .imageLeading

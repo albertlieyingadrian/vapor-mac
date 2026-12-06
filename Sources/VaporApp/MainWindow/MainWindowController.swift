@@ -1,0 +1,483 @@
+import AppKit
+import SwiftUI
+import VaporMacCore
+import VaporUI
+
+/// Owns the main window: builds it on first use, turns the app into a regular one (Dock
+/// icon, app switcher, menu bar) while it is open, and handles its keyboard.
+@MainActor
+final class MainWindowController: NSObject, NSWindowDelegate {
+    let model = MainWindowModel()
+    let overlayCoordinator = VaporOverlayCoordinator()
+
+    private let store: PoolStore
+    private let canCheckForUpdates: () -> Bool
+    private let onCheckForUpdates: () -> Void
+    private let onQuit: () -> Void
+    /// False in the dogfood harness, where the app is already a regular one.
+    private let managesActivationPolicy: Bool
+
+    private(set) var window: NSWindow?
+    private var keyMonitor: Any?
+
+    private static let frameName = "VaporMainWindow"
+
+    init(
+        store: PoolStore,
+        managesActivationPolicy: Bool,
+        canCheckForUpdates: @escaping () -> Bool,
+        onCheckForUpdates: @escaping () -> Void,
+        onQuit: @escaping () -> Void
+    ) {
+        self.store = store
+        self.managesActivationPolicy = managesActivationPolicy
+        self.canCheckForUpdates = canCheckForUpdates
+        self.onCheckForUpdates = onCheckForUpdates
+        self.onQuit = onQuit
+        super.init()
+        // A menu's search field takes the keyboard; when the menu closes, the prompt
+        // gets it back if the prompt is what is on screen.
+        overlayCoordinator.onSearchMenuDismiss = { [weak self] in
+            guard let self, self.paneKind == .newSession, self.store.isConnected else { return }
+            self.store.promptFocusRequest &+= 1
+        }
+    }
+
+    /// Called once the window has closed and the app is a menu bar app again.
+    var onClosed: (() -> Void)?
+
+    /// An editable field in the window holds the keyboard. Selected read-only text, such
+    /// as a prompt being copied, does not count: the list keeps its keys.
+    var isEditingText: Bool {
+        (window?.firstResponder as? NSTextView)?.isEditable == true
+    }
+
+    /// Whether a Session menu command has something to act on right now. The menu's key
+    /// equivalents are tried before a text field sees the key, so a command that is not
+    /// valid must say so or it would take Command-Delete and Command-R from the field.
+    func canPerform(_ command: SessionCommand) -> Bool {
+        guard isKey, model.pane == .sessions, let task = model.selectedTask(store) else { return false }
+        switch command {
+        case .open: return SessionActions.canOpenInRex(task)
+        case .rename: return model.renamingTaskId == nil
+        case .dismiss: return !isEditingText
+        }
+    }
+
+    enum SessionCommand { case open, rename, dismiss }
+
+    var isVisible: Bool { window?.isVisible == true }
+    var isKey: Bool { window?.isKeyWindow == true }
+
+    // MARK: - Showing
+
+    /// Brings the window forward, optionally on a pane or a session.
+    func show(pane: MainPane? = nil, selecting taskId: String? = nil) {
+        let window = self.window ?? makeWindow()
+        self.window = window
+
+        if let taskId {
+            model.filter = ""
+            model.select(taskId, store: store, reveal: true)
+        } else if let pane {
+            switch pane {
+            case .newSession: model.showNewSession(store: store)
+            case .settings: model.showSettings()
+            case .sessions: model.pane = .sessions
+            }
+        }
+
+        if managesActivationPolicy, NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+            NSApp.mainMenu = MainMenuBuilder.build()
+            if case .needsYou(let count) = store.state.statusBadge, count > 0 {
+                NSApp.dockTile.badgeLabel = TaskPresentation.badgeText(count: count)
+            } else {
+                NSApp.dockTile.badgeLabel = nil
+            }
+        }
+        store.recordPanelEvent("main_window_opened", detail: taskId != nil ? "session" : "\(pane.map { "\($0)" } ?? "front")")
+        if window.isMiniaturized {
+            window.deminiaturize(nil)
+        }
+        let wasVisible = window.isVisible
+        if !wasVisible, !window.styleMask.contains(.fullScreen) {
+            // A window closed in full screen never reported leaving it; measure again
+            // so New session cannot sit under the window buttons.
+            model.windowButtonsInset = 78
+            Self.measureChrome(window, into: model)
+        }
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        installKeyMonitor()
+        syncVisibility()
+        if !wasVisible {
+            settleInitialFocus(in: window)
+        }
+    }
+
+    /// Tells the store whether the window can actually be seen. A window that is
+    /// minimised, hidden with the app, fully covered or behind a locked screen must not
+    /// keep the clock ticking and the usage probes running.
+    private func syncVisibility() {
+        guard let window else {
+            store.isMainWindowOpen = false
+            return
+        }
+        store.isMainWindowOpen = window.isVisible && !window.isMiniaturized
+            && window.occlusionState.contains(.visible)
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        syncVisibility()
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        syncVisibility()
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        syncVisibility()
+    }
+
+    /// A window that has just opened gives the keyboard to the session list, so arrows,
+    /// J and K and Return work at once. AppKit would otherwise put the cursor in the
+    /// first text field it finds, the filter. With nothing to list, or on New session,
+    /// the prompt takes it instead.
+    private func settleInitialFocus(in window: NSWindow) {
+        DispatchQueue.main.async { [weak self, weak window] in
+            guard let self, let window, window.isVisible else { return }
+            let showsComposer = self.model.pane == .newSession
+                || (self.model.pane == .sessions && self.store.state.filteredTasks.isEmpty)
+            if showsComposer, self.store.isConnected {
+                self.store.promptFocusRequest &+= 1
+            } else if window.firstResponder is NSTextView {
+                window.makeFirstResponder(nil)
+            }
+        }
+    }
+
+    /// For the smoke run: draws the window as it is on screen, title bar included, to a
+    /// file, with a few facts about its state beside it. Asked for with
+    /// `VAPOR_MAC_MAIN_WINDOW_SHOT=PATH.png`.
+    func writeEvidence(to path: String) {
+        guard let window, let frameView = window.contentView?.superview else { return }
+        let bounds = frameView.bounds
+        if let rep = frameView.bitmapImageRepForCachingDisplay(in: bounds) {
+            frameView.cacheDisplay(in: bounds, to: rep)
+            if let png = rep.representation(using: .png, properties: [:]) {
+                try? png.write(to: URL(fileURLWithPath: path), options: .atomic)
+            }
+        }
+        let policy: String = switch NSApp.activationPolicy() {
+        case .regular: "regular"
+        case .accessory: "accessory"
+        case .prohibited: "prohibited"
+        @unknown default: "unknown"
+        }
+        let facts: [String: Any] = [
+            "visible": window.isVisible,
+            "key": window.isKeyWindow,
+            "activation_policy": policy,
+            "app_active": NSApp.isActive,
+            "main_menu_items": NSApp.mainMenu?.items.map(\.title) ?? [],
+            "titlebar_height": Double(model.titlebarHeight),
+            "window_buttons_inset": Double(model.windowButtonsInset),
+            "frame": [Double(window.frame.width), Double(window.frame.height)],
+            "sessions_listed": model.ordered(store).count,
+            "selected": model.selection ?? "",
+            "connected": store.isConnected,
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: facts, options: [.prettyPrinted, .sortedKeys]) {
+            try? data.write(to: URL(fileURLWithPath: path + ".json"), options: .atomic)
+        }
+    }
+
+    func close() {
+        window?.performClose(nil)
+    }
+
+    private func makeWindow() -> NSWindow {
+        let size = MainWindowMetrics.defaultSize
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        Self.configureChrome(window)
+        window.delegate = self
+
+        let root = MainWindowView(
+            store: store,
+            model: model,
+            overlayCoordinator: overlayCoordinator,
+            canCheckForUpdates: canCheckForUpdates(),
+            onCheckForUpdates: onCheckForUpdates,
+            onQuit: onQuit
+        )
+        let hosting = NSHostingView(rootView: root)
+        hosting.wantsLayer = true
+        hosting.layerContentsRedrawPolicy = .onSetNeedsDisplay
+        window.contentView = hosting
+        window.setContentSize(size)
+        window.contentMinSize = MainWindowMetrics.minimumSize
+
+        Self.measureChrome(window, into: model)
+
+        window.setFrameAutosaveName(Self.frameName)
+        if !window.setFrameUsingName(Self.frameName) {
+            window.center()
+        }
+        return window
+    }
+
+    /// A dark window whose content runs under a transparent title bar. An empty compact
+    /// toolbar gives the bar the height of the strips drawn under it and centres the
+    /// window buttons in it.
+    static func configureChrome(_ window: NSWindow) {
+        window.title = "Vapor"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.backgroundColor = NSColor(red: 0.078, green: 0.078, blue: 0.078, alpha: 1)
+        window.isReleasedWhenClosed = false
+        window.isMovableByWindowBackground = false
+        window.tabbingMode = .disallowed
+        window.collectionBehavior = [.fullScreenPrimary]
+        let toolbar = NSToolbar(identifier: "VaporMainToolbar")
+        toolbar.displayMode = .iconOnly
+        toolbar.allowsUserCustomization = false
+        window.toolbar = toolbar
+        window.toolbarStyle = .unifiedCompact
+        window.titlebarSeparatorStyle = .none
+    }
+
+    /// Reads the title bar's real height and the room the window buttons take, so the
+    /// strips drawn under the bar line up with them on every macOS version.
+    static func measureChrome(_ window: NSWindow, into model: MainWindowModel) {
+        let titlebar = window.frame.height - window.contentLayoutRect.height
+        if titlebar >= 24, titlebar <= 64 {
+            model.titlebarHeight = titlebar.rounded()
+        }
+        if let zoom = window.standardWindowButton(.zoomButton), let host = zoom.superview {
+            let frame = host.convert(zoom.frame, to: nil)
+            if frame.maxX > 20, frame.maxX < 140 {
+                model.windowButtonsInset = (frame.maxX + 12).rounded()
+            }
+        }
+    }
+
+    // MARK: - Window delegate
+
+    func windowWillClose(_ notification: Notification) {
+        removeKeyMonitor()
+        overlayCoordinator.dismiss()
+        model.cancelRename()
+        store.isMainWindowOpen = false
+        store.recordPanelEvent("main_window_closed", detail: "")
+        // The close may have come from this app's own menu (Command-W), which must not
+        // be torn down while its action is still running: finish on the next turn.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.window?.isVisible != true else { return }
+            if self.managesActivationPolicy {
+                // Back to a menu bar app: no Dock icon and no app menu until it is opened again.
+                NSApp.mainMenu = nil
+                NSApp.setActivationPolicy(.accessory)
+            }
+            self.onClosed?()
+        }
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        overlayCoordinator.dismiss()
+    }
+
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        // No window buttons to clear in full screen.
+        model.windowButtonsInset = 14
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        if let window {
+            model.windowButtonsInset = 78
+            Self.measureChrome(window, into: model)
+        }
+    }
+
+    // MARK: - Keyboard
+
+    private func installKeyMonitor() {
+        guard keyMonitor == nil else { return }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, let window = self.window, event.window === window else { return event }
+            return self.handleKeyDown(event, in: window)
+        }
+    }
+
+    private func removeKeyMonitor() {
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+            self.keyMonitor = nil
+        }
+    }
+
+    private func handleKeyDown(_ event: NSEvent, in window: NSWindow) -> NSEvent? {
+        let textView = window.firstResponder as? NSTextView
+        // While an input method is composing, its keys are its own.
+        if textView?.hasMarkedText() == true {
+            return event
+        }
+        if overlayCoordinator.handleKeyDown(event) {
+            return nil
+        }
+
+        let intent = MainWindowKeys.intent(
+            keyCode: event.keyCode,
+            characters: event.charactersIgnoringModifiers ?? "",
+            command: event.modifierFlags.contains(.command),
+            shift: event.modifierFlags.contains(.shift),
+            option: event.modifierFlags.contains(.option),
+            control: event.modifierFlags.contains(.control),
+            context: MainWindowKeys.Context(
+                pane: paneKind,
+                isTyping: textView?.isEditable == true,
+                isFilterFocused: model.isFilterFocused,
+                isRenaming: model.renamingTaskId != nil,
+                isComposerFocused: window.firstResponder is VaporComposerTextView,
+                hasSelection: model.selectedTask(store) != nil
+            )
+        )
+        guard let intent else { return event }
+        perform(intent, in: window)
+        return nil
+    }
+
+    private var paneKind: MainWindowKeys.Pane {
+        switch model.pane {
+        case .sessions:
+            // With no sessions the sessions pane shows the composer.
+            return store.state.filteredTasks.isEmpty ? .newSession : .sessions
+        case .newSession: return .newSession
+        case .settings: return .settings
+        }
+    }
+
+    private func perform(_ intent: MainWindowKeys.Intent, in window: NSWindow) {
+        switch intent {
+        case .newSession:
+            model.showNewSession(store: store)
+        case .focusFilter:
+            model.focusFilter()
+        case .showSettings:
+            model.showSettings()
+        case .showSessions:
+            model.cancelRename()
+            model.pane = .sessions
+        case .openBrowser:
+            Task { await store.openVaporBrowser() }
+        case .moveSelection(let delta):
+            model.moveSelection(by: delta, store: store)
+        case .openSelected:
+            guard let task = model.selectedTask(store), SessionActions.canOpenInRex(task) else {
+                NSSound.beep()
+                return
+            }
+            Task { await store.focusTask(task) }
+        case .renameSelected:
+            if let task = model.selectedTask(store) {
+                model.beginRename(task)
+            }
+        case .dismissSelected:
+            if let task = model.selectedTask(store) {
+                Task { await store.dismissTask(task) }
+            }
+        case .dispatch:
+            if store.isConnected {
+                Task { await store.dispatchTask() }
+            }
+        case .escape:
+            if !model.handleEscape() {
+                // Nothing to back out of: let go of whatever field holds the keyboard.
+                window.makeFirstResponder(nil)
+            } else if window.firstResponder is NSTextView, model.renamingTaskId == nil, !model.isFilterFocused {
+                window.makeFirstResponder(nil)
+            }
+        }
+    }
+}
+
+/// The app's menu bar while the main window is open. The system requires one of a regular
+/// app; it also gives text fields their standard editing keys.
+@MainActor
+enum MainMenuBuilder {
+    static func build() -> NSMenu {
+        let main = NSMenu()
+
+        let app = NSMenu()
+        app.addItem(withTitle: "About Vapor", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        app.addItem(.separator())
+        app.addItem(withTitle: "Settings…", action: #selector(AppDelegate.menuShowSettings(_:)), keyEquivalent: ",")
+        app.addItem(withTitle: "Check for Updates…", action: #selector(AppDelegate.menuCheckForUpdates(_:)), keyEquivalent: "")
+        app.addItem(.separator())
+        app.addItem(withTitle: "Hide Vapor", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let hideOthers = app.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        hideOthers.keyEquivalentModifierMask = [.command, .option]
+        app.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        app.addItem(.separator())
+        app.addItem(withTitle: "Quit Vapor", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        add(app, titled: "Vapor", to: main)
+
+        let file = NSMenu(title: "File")
+        file.addItem(withTitle: "New Session", action: #selector(AppDelegate.menuNewSession(_:)), keyEquivalent: "n")
+        file.addItem(.separator())
+        file.addItem(withTitle: "Close Window", action: #selector(AppDelegate.menuCloseWindow(_:)), keyEquivalent: "w")
+        add(file, titled: "File", to: main)
+
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        let redo = edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "z")
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        add(edit, titled: "Edit", to: main)
+
+        let view = NSMenu(title: "View")
+        view.addItem(withTitle: "Sessions", action: #selector(AppDelegate.menuShowSessions(_:)), keyEquivalent: "1")
+        view.addItem(withTitle: "Filter Sessions", action: #selector(AppDelegate.menuFocusFilter(_:)), keyEquivalent: "k")
+        view.addItem(.separator())
+        let browser = view.addItem(withTitle: "Open VaporBrowser", action: #selector(AppDelegate.menuOpenBrowser(_:)), keyEquivalent: "b")
+        browser.keyEquivalentModifierMask = [.command, .shift]
+        view.addItem(.separator())
+        let fullScreen = view.addItem(withTitle: "Enter Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
+        fullScreen.keyEquivalentModifierMask = [.command, .control]
+        add(view, titled: "View", to: main)
+
+        let session = NSMenu(title: "Session")
+        session.addItem(withTitle: "Open in Rex", action: #selector(AppDelegate.menuOpenSelected(_:)), keyEquivalent: "")
+        session.addItem(withTitle: "Rename…", action: #selector(AppDelegate.menuRenameSelected(_:)), keyEquivalent: "r")
+        session.addItem(.separator())
+        let dismiss = session.addItem(withTitle: "Hide from List", action: #selector(AppDelegate.menuDismissSelected(_:)), keyEquivalent: "\u{8}")
+        dismiss.keyEquivalentModifierMask = [.command]
+        add(session, titled: "Session", to: main)
+
+        let window = NSMenu(title: "Window")
+        window.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        window.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        window.addItem(.separator())
+        window.addItem(withTitle: "Bring All to Front", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
+        add(window, titled: "Window", to: main)
+        NSApp.windowsMenu = window
+
+        return main
+    }
+
+    private static func add(_ menu: NSMenu, titled title: String, to main: NSMenu) {
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.submenu = menu
+        main.addItem(item)
+    }
+}

@@ -126,17 +126,38 @@ final class PoolStore {
     var isPopoverOpen = false {
         didSet {
             NotificationManager.shared.isPopoverOpen = isPopoverOpen
-            if isPopoverOpen {
-                nowSecs = UInt64(Date().timeIntervalSince1970)
-                startTickTimer()
-                if case .connected = state.connection {
-                    refreshTasksAndProjects()
-                    maybeAutoSyncUsage(maxAgeSecs: 45)
-                }
-                refreshBrowserStatus()
-            } else {
-                stopTickTimer()
+            surfaceVisibilityChanged(opened: isPopoverOpen)
+        }
+    }
+
+    /// The main window is on screen. Like the open panel it keeps the clock and the lists
+    /// fresh, but it does not silence notifications: the window may be behind other apps.
+    var isMainWindowOpen = false {
+        didSet {
+            guard isMainWindowOpen != oldValue else { return }
+            surfaceVisibilityChanged(opened: isMainWindowOpen)
+        }
+    }
+
+    /// The session the last successful dispatch started, so a surface can show it.
+    var lastDispatchedTaskId: String?
+
+    /// Extensions the daemon has loaded, for Settings. `nil` until first asked for.
+    var plugins: [PluginInfo]?
+    var pluginsError: String?
+    var isLoadingPlugins = false
+
+    private func surfaceVisibilityChanged(opened: Bool) {
+        if opened {
+            nowSecs = UInt64(Date().timeIntervalSince1970)
+            startTickTimer()
+            if case .connected = state.connection {
+                refreshTasksAndProjects()
+                maybeAutoSyncUsage(maxAgeSecs: 45)
             }
+            refreshBrowserStatus()
+        } else if !isPopoverOpen && !isMainWindowOpen {
+            stopTickTimer()
         }
     }
 
@@ -160,6 +181,12 @@ final class PoolStore {
     private let stateFileURL: URL
 
     var onBadgeChange: (@MainActor (PoolBadgeState) -> Void)?
+    /// Opens the main window, optionally on a pane or on one session. Set by the app.
+    @ObservationIgnored var onOpenMainWindow: (@MainActor (MainPane?, String?) -> Void)?
+
+    func openMainWindow(pane: MainPane? = nil, selecting taskId: String? = nil) {
+        onOpenMainWindow?(pane, taskId)
+    }
 
     private let session: URLSession
     private let openVerificationURL: (URL) -> Void
@@ -469,6 +496,8 @@ final class PoolStore {
         state.tasks = []
         state.projects = []
         state.hosts = []
+        plugins = nil
+        pluginsError = nil
         PoolReducer.clearSubscriptionRequired(state: &state)
         PoolReducer.markDisconnected(state: &state)
         notifyBadgeIfNeeded()
@@ -857,7 +886,7 @@ final class PoolStore {
                         notifyBadgeIfNeeded()
                         if shouldFetchTasksAndProjects {
                             refreshTasksAndProjects()
-                            if isPopoverOpen {
+                            if isPopoverOpen || isMainWindowOpen {
                                 maybeAutoSyncUsage(maxAgeSecs: 45)
                             }
                         }
@@ -1002,23 +1031,50 @@ final class PoolStore {
             self.dispatchPrompt = ""
             self.composerAttachments = []
             self.selectedTab = .home
+            self.lastDispatchedTaskId = taskId
             self.refreshTasksAndProjects()
         }
     }
 
     func focusTask(_ task: TaskRecord) async {
         let start = Date()
+        let isLocal = connectionMode.isLocalLoopback
+        if isLocal, NSApp.isActive,
+           let rexApp = NSWorkspace.shared.runningApplications.first(where: {
+               $0.bundleIdentifier == "com.superlogical.rex" || $0.localizedName == "Rex"
+           })
+        {
+            // Cooperative activation on macOS 14+: yield before asking vapord so `rex -C`
+            // Remote Control can bring Rex in front of Vapor's main window.
+            NSApp.yieldActivation(to: rexApp)
+        }
         await performBusyAction(eventName: "focus_task") {
             let resp = try await self.client.focusTask(id: task.id, hostId: task.hostId)
             let elapsedMs = Int(Date().timeIntervalSince(start) * 1000)
             self.recorder.record(
                 level: .info,
                 event: "focus_task",
-                detail: "id=\(task.id) session=\(resp.rexSession)",
+                detail: "id=\(task.id) session=\(resp.rexSession) block=\(resp.focusedBlock)",
                 ms: elapsedMs
             )
-            if resp.needsAppActivate && !self.client.mode.isCloudRelay {
-                Self.activateRex(sessionLabel: resp.rexSession)
+            let sessionFound = !resp.rexSession.isEmpty
+            if resp.needsAppActivate, isLocal, sessionFound {
+                Self.activateRex(session: resp.rexSession, label: resp.rexSessionLabel)
+            }
+            if !resp.focusedBlock {
+                if !sessionFound {
+                    self.showNotice(VaporNotice(
+                        tone: .warning,
+                        message: "That session is no longer open in Rex."
+                    ))
+                } else if task.rexBlock?.isEmpty == false {
+                    // Rex switched to the right window, but the session's own pane was
+                    // closed there: say so rather than leave the person looking for it.
+                    let message = isLocal
+                        ? "That session's pane is no longer open in Rex. Its window is in front."
+                        : "That session's pane is no longer open in Rex on its host."
+                    self.showNotice(VaporNotice(tone: .warning, message: message))
+                }
             }
         }
     }
@@ -1035,8 +1091,95 @@ final class PoolStore {
         }
     }
 
-    private static func activateRex(sessionLabel: String) {
-        let scriptSource = RexFocusHelper.appleScriptCommand(sessionLabel: sessionLabel)
+    /// Names a session, or with `nil` hands the name back to the automatic namer.
+    /// Returns true when the daemon took the change.
+    @discardableResult
+    func renameTask(_ task: TaskRecord, to title: String?) async -> Bool {
+        guard allowConnections else { return false }
+        let wanted = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let wanted, wanted.isEmpty { return false }
+        var renamed = false
+        beginBusy()
+        defer { endBusy() }
+        do {
+            let updated = try await client.renameTask(id: task.id, title: wanted, hostId: task.hostId)
+            taskMutationGeneration &+= 1
+            let now = UInt64(Date().timeIntervalSince1970)
+            _ = PoolReducer.reduce(state: &state, event: .taskUpdated(updated), nowSecs: now, hostId: task.hostId)
+            recorder.record(level: .info, event: "rename_task", detail: "id=\(task.id) pinned=\(wanted != nil)")
+            renamed = true
+        } catch VaporClientError.httpError(let statusCode, _) where statusCode == 404 || statusCode == 405 {
+            // A daemon that can rename answers 404 only for a session it no longer has;
+            // an older one has no such route at all.
+            if DaemonCapabilities.supportsRename(version: daemonVersion) {
+                showNotice(VaporNotice(tone: .warning, message: "That session is gone, so it cannot be renamed."))
+                recorder.record(level: .warn, event: "rename_task_gone", detail: "id=\(task.id)")
+            } else {
+                let running = daemonVersion.map { " This one is \($0)." } ?? ""
+                showNotice(VaporNotice(
+                    tone: .warning,
+                    message: "Renaming sessions needs vapord 0.5 or newer.\(running) Update vapord, then try again."
+                ))
+                recorder.record(level: .warn, event: "rename_task_unsupported", detail: "status=\(statusCode)")
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+            recorder.record(level: .error, event: "rename_task_failed", detail: error.localizedDescription)
+        }
+        return renamed
+    }
+
+    /// Loads the daemon's extensions for Settings. `reload` first asks the daemon to read
+    /// its extensions folder again.
+    func refreshPlugins(reload: Bool = false) async {
+        // A replay or a preview must never talk to a real daemon.
+        guard allowConnections, !isLoadingPlugins else { return }
+        isLoadingPlugins = true
+        defer { isLoadingPlugins = false }
+        do {
+            plugins = reload ? try await client.reloadPlugins() : try await client.fetchPlugins()
+            pluginsError = nil
+        } catch VaporClientError.httpError(let statusCode, _) where reload && (statusCode == 404 || statusCode == 405) {
+            pluginsError = "Reloading extensions needs vapord 0.5 or newer. Restart the daemon to pick up changes."
+            // Keep the list already shown if the plain fetch fails as well.
+            if let listed = try? await client.fetchPlugins() {
+                plugins = listed
+            }
+        } catch {
+            pluginsError = error.localizedDescription
+        }
+    }
+
+    /// Ejects an editable copy of a built-in extension into `~/.config/vapor/plugins/<shortName>`,
+    /// reloads `vapord`'s extensions list, and reveals the script in Finder.
+    func ejectBuiltinPlugin(_ shortName: String) async {
+        guard allowConnections, !isLoadingPlugins, connectionMode.isLocalLoopback else { return }
+        pluginsError = nil
+        let home = NSHomeDirectory()
+        guard let vaporPath = LocalVaporCLIDiscovery.findExecutable(homeDirectory: home) else {
+            pluginsError = "Local vapor CLI not found in ~/.local/bin, /opt/homebrew/bin or /usr/local/bin."
+            return
+        }
+        isLoadingPlugins = true
+        let outcome = await Task.detached(priority: .userInitiated) {
+            Self.runProcess(executable: vaporPath, arguments: ["plugin", "eject", shortName])
+        }.value
+        isLoadingPlugins = false
+        if outcome.status != 0 {
+            pluginsError = outcome.stderr.isEmpty
+                ? "vapor plugin eject \(shortName) exited with status \(outcome.status)."
+                : outcome.stderr
+            return
+        }
+        await refreshPlugins(reload: true)
+        let pluginDir = URL(fileURLWithPath: "\(home)/.config/vapor/plugins/\(shortName)", isDirectory: true)
+        let scriptFile = pluginDir.appendingPathComponent("name.sh")
+        let revealTarget = FileManager.default.fileExists(atPath: scriptFile.path) ? scriptFile : pluginDir
+        NSWorkspace.shared.activateFileViewerSelecting([revealTarget])
+    }
+
+    private static func activateRex(session: String, label: String?) {
+        let scriptSource = RexFocusHelper.appleScript(session: session, label: label)
         Task.detached(priority: .userInitiated) {
             if let script = NSAppleScript(source: scriptSource) {
                 var errorInfo: NSDictionary?
@@ -1906,7 +2049,7 @@ final class PoolStore {
                 try? await Task.sleep(for: .seconds(1))
                 guard let self, !Task.isCancelled else { return }
                 self.nowSecs = UInt64(Date().timeIntervalSince1970)
-                if self.isPopoverOpen {
+                if self.isPopoverOpen || self.isMainWindowOpen {
                     self.maybeAutoSyncUsage(maxAgeSecs: 90, minAttemptGapSecs: 60)
                 }
             }

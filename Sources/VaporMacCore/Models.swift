@@ -2,8 +2,8 @@ import Foundation
 
 /// Build and distribution metadata for Vapor for macOS.
 public enum VaporMacVersion {
-    public static let current = "0.9.3"
-    public static let buildNumber = "21"
+    public static let current = "0.10.0"
+    public static let buildNumber = "22"
     public static let sparklePublicKey = "q3Sn8WkrC5wZWxnaTYiCt/EMw2ioJXjHJ+vm21jgf2Q="
 }
 
@@ -827,6 +827,14 @@ public struct TaskRecord: Codable, Equatable, Hashable, Identifiable, Sendable {
     public let attention: TaskAttention?
     /// Absent for dispatched tasks (the wire default).
     public let origin: TaskOrigin?
+    /// True when a person named the session, so the automatic name no longer replaces it.
+    /// Daemons before 0.5 never send it.
+    public let titlePinned: Bool?
+
+    /// A person chose this session's name.
+    public var hasPinnedTitle: Bool {
+        titlePinned == true
+    }
 
     /// The task is stopped on a request only a person can answer.
     public var needsYou: Bool {
@@ -860,6 +868,7 @@ public struct TaskRecord: Codable, Equatable, Hashable, Identifiable, Sendable {
         case model
         case attention
         case origin
+        case titlePinned = "title_pinned"
     }
 
     public init(
@@ -883,7 +892,8 @@ public struct TaskRecord: Codable, Equatable, Hashable, Identifiable, Sendable {
         tier: ModelTier? = nil,
         model: String? = nil,
         attention: TaskAttention? = nil,
-        origin: TaskOrigin? = nil
+        origin: TaskOrigin? = nil,
+        titlePinned: Bool? = nil
     ) {
         self.id = id
         self.prompt = prompt
@@ -906,6 +916,97 @@ public struct TaskRecord: Codable, Equatable, Hashable, Identifiable, Sendable {
         self.model = model
         self.attention = attention
         self.origin = origin
+        self.titlePinned = titlePinned
+    }
+}
+
+/// Request payload for `POST /v1/tasks/{id}/rename`. A `nil` title hands the name back to
+/// the automatic namer; it is sent as an explicit `null`.
+public struct RenameTaskRequest: Codable, Equatable, Sendable {
+    public let title: String?
+
+    public init(title: String?) {
+        self.title = title
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case title
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        if let title {
+            try container.encode(title, forKey: .title)
+        } else {
+            try container.encodeNil(forKey: .title)
+        }
+    }
+}
+
+/// One extension the daemon has loaded (`GET /v1/plugins`).
+public struct PluginInfo: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let name: String
+    public let mode: String
+    public let events: [String]
+    public let capabilities: [String]
+    public let command: [String]
+    public let manifestPath: String
+    public let enabled: Bool
+    /// Ships inside the daemon rather than in the extensions folder. Daemons before 0.5
+    /// never send it.
+    public let builtin: Bool?
+    public let lastError: String?
+    public let lastRunSecs: UInt64?
+
+    public var id: String { name }
+
+    public var isBuiltin: Bool {
+        builtin == true || mode == "builtin" || name.hasPrefix("builtin:")
+    }
+
+    /// Name without the `builtin:` wire prefix, for UI labels where a `built in` badge is already shown.
+    public var displayName: String {
+        if isBuiltin, name.hasPrefix("builtin:") {
+            return String(name.dropFirst("builtin:".count))
+        }
+        return name
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case mode
+        case events
+        case capabilities
+        case command
+        case manifestPath = "manifest_path"
+        case enabled
+        case builtin
+        case lastError = "last_error"
+        case lastRunSecs = "last_run_secs"
+    }
+
+    public init(
+        name: String,
+        mode: String,
+        events: [String] = [],
+        capabilities: [String] = [],
+        command: [String] = [],
+        manifestPath: String = "",
+        enabled: Bool = true,
+        builtin: Bool? = nil,
+        lastError: String? = nil,
+        lastRunSecs: UInt64? = nil
+    ) {
+        self.name = name
+        self.mode = mode
+        self.events = events
+        self.capabilities = capabilities
+        self.command = command
+        self.manifestPath = manifestPath
+        self.enabled = enabled
+        self.builtin = builtin
+        self.lastError = lastError
+        self.lastRunSecs = lastRunSecs
     }
 }
 
@@ -956,6 +1057,8 @@ public struct FocusTaskResponse: Codable, Equatable, Hashable, Sendable {
     public let rexSession: String
     public let rexWindow: String?
     public let rexBlock: String?
+    /// The session's label in Rex. vapord 0.5 and newer send it when the session was found.
+    public let rexSessionLabel: String?
 
     enum CodingKeys: String, CodingKey {
         case focusedBlock = "focused_block"
@@ -963,6 +1066,7 @@ public struct FocusTaskResponse: Codable, Equatable, Hashable, Sendable {
         case rexSession = "rex_session"
         case rexWindow = "rex_window"
         case rexBlock = "rex_block"
+        case rexSessionLabel = "rex_session_label"
     }
 
     public init(
@@ -970,13 +1074,15 @@ public struct FocusTaskResponse: Codable, Equatable, Hashable, Sendable {
         needsAppActivate: Bool,
         rexSession: String,
         rexWindow: String? = nil,
-        rexBlock: String? = nil
+        rexBlock: String? = nil,
+        rexSessionLabel: String? = nil
     ) {
         self.focusedBlock = focusedBlock
         self.needsAppActivate = needsAppActivate
         self.rexSession = rexSession
         self.rexWindow = rexWindow
         self.rexBlock = rexBlock
+        self.rexSessionLabel = rexSessionLabel
     }
 }
 

@@ -185,6 +185,14 @@ private struct TaskRowView: View {
                     )
                 )
             }
+            items.append(
+                VaporMenuItem(
+                    id: "details.\(task.id)",
+                    title: "Show Details",
+                    glyph: .window,
+                    action: { store.openMainWindow(selecting: task.id) }
+                )
+            )
             if !task.prompt.isEmpty {
                 items.append(
                     VaporMenuItem(
