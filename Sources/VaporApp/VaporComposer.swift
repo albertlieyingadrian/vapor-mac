@@ -286,6 +286,38 @@ enum VaporComposerMetrics {
 
 // MARK: - Prompt Text View
 
+enum DictationHoldEvent: Equatable {
+    case began
+    case ended(submit: Bool)
+}
+
+struct DictationKeyHold {
+    private(set) var held = false
+    private var submit = false
+
+    mutating func optionChanged(key: UInt16, flags: NSEvent.ModifierFlags) -> DictationHoldEvent? {
+        guard key == 61 else { return nil }
+        if held { return end() }
+        guard flags.contains(.option) else { return nil }
+        held = true
+        return .began
+    }
+
+    mutating func requestSubmit() -> Bool {
+        guard held else { return false }
+        submit = true
+        return true
+    }
+
+    mutating func end(cancelSubmission: Bool = false) -> DictationHoldEvent? {
+        guard held else { return nil }
+        let shouldSubmit = submit && !cancelSubmission
+        held = false
+        submit = false
+        return .ended(submit: shouldSubmit)
+    }
+}
+
 /// Plain-text prompt editor for the floating panel. The app has no main menu, so the editing key
 /// equivalents (⌘V/⌘C/⌘X/⌘A/⌘Z/⇧⌘Z) and ⌘↩ are handled here.
 final class VaporComposerTextView: NSTextView {
@@ -303,6 +335,8 @@ final class VaporComposerTextView: NSTextView {
     var onNotice: ((String) -> Void)?
     var onDropTargetChange: ((Bool) -> Void)?
     var onMoveToWindow: (() -> Void)?
+    var onRightOptionHoldChange: ((DictationHoldEvent) -> Void)?
+    private var dictationHold = DictationKeyHold()
 
     private enum AttachmentDrag {
         case files
@@ -386,6 +420,7 @@ final class VaporComposerTextView: NSTextView {
         guard event.type == .keyDown, !hasMarkedText() else { return false }
         let flags = event.modifierFlags.intersection(Self.commandModifiers)
         if Self.isReturn(event) {
+            if isEditable, flags == [.option], dictationHold.requestSubmit() { return true }
             guard flags == [.command] else { return false }
             if isEditable { onSubmit?() }
             return true
@@ -433,6 +468,14 @@ final class VaporComposerTextView: NSTextView {
             }
         }
         super.keyDown(with: event)
+    }
+
+    override func flagsChanged(with event: NSEvent) {
+        // Right Option (`keyCode == 61`) hold-to-speak live dictation inside floating panel & main window.
+        if isEditable || dictationHold.held, let transition = dictationHold.optionChanged(key: event.keyCode, flags: event.modifierFlags) {
+            onRightOptionHoldChange?(transition)
+        }
+        super.flagsChanged(with: event)
     }
 
     /// Tab moves keyboard focus instead of typing a tab character.
@@ -637,13 +680,23 @@ final class VaporComposerTextView: NSTextView {
 
     override func resignFirstResponder() -> Bool {
         let resigned = super.resignFirstResponder()
-        if resigned { onFocusChange?(false) }
+        if resigned { cancelDictationHold(); onFocusChange?(false) }
         return resigned
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window != nil { onMoveToWindow?() }
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
+        if let window {
+            NotificationCenter.default.addObserver(self, selector: #selector(cancelDictationHold), name: NSWindow.didResignKeyNotification, object: window)
+            onMoveToWindow?()
+        } else {
+            cancelDictationHold()
+        }
+    }
+
+    @objc func cancelDictationHold() {
+        if let transition = dictationHold.end(cancelSubmission: true) { onRightOptionHoldChange?(transition) }
     }
 
     // MARK: Placeholder
@@ -801,6 +854,7 @@ private struct VaporComposerTextArea: NSViewRepresentable {
     var onNotice: (String) -> Void
     var onWidthChange: (CGFloat) -> Void
     var onDropTargetChange: (Bool) -> Void
+    var onRightOptionHoldChange: (DictationHoldEvent) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -824,6 +878,9 @@ private struct VaporComposerTextArea: NSViewRepresentable {
         }
         textView.onDropTargetChange = { [weak coordinator] targeted in
             coordinator?.parent.onDropTargetChange(targeted)
+        }
+        textView.onRightOptionHoldChange = { [weak coordinator] held in
+            coordinator?.parent.onRightOptionHoldChange(held)
         }
         textView.onFocusChange = { [weak coordinator] focused in
             // First responder changes can happen inside a SwiftUI update (view removal, programmatic focus).
@@ -856,6 +913,8 @@ private struct VaporComposerTextArea: NSViewRepresentable {
         textView.onAttach = nil
         textView.onNotice = nil
         textView.onDropTargetChange = nil
+        textView.cancelDictationHold()
+        textView.onRightOptionHoldChange = nil
         textView.onFocusChange = nil
         textView.onMoveToWindow = nil
         nsView.onWidthChange = nil
@@ -1087,6 +1146,11 @@ struct VaporComposer: View {
     var onDropTargetChange: (Bool) -> Void
     /// Draws the composer's own accent outline while a file or image drag is over it.
     var showsDropHighlight: Bool
+    /// Live 300ms uncommitted partial speech transcript shown with a crisp terracotta underline.
+    var dictationPreview: String
+    var waveform: [Float]
+    var isDictating: Bool
+    var onDictationHoldChange: (DictationHoldEvent) -> Void
 
     @State private var textWidth: CGFloat = 0
     @State private var isTextDropTargeted = false
@@ -1102,7 +1166,11 @@ struct VaporComposer: View {
         onSubmit: @escaping () -> Void,
         onNotice: @escaping (String) -> Void,
         onDropTargetChange: @escaping (Bool) -> Void = { _ in },
-        showsDropHighlight: Bool = true
+        showsDropHighlight: Bool = true,
+        dictationPreview: String = "",
+        waveform: [Float] = [],
+        isDictating: Bool = false,
+        onDictationHoldChange: @escaping (DictationHoldEvent) -> Void = { _ in }
     ) {
         _text = text
         _attachments = attachments
@@ -1114,6 +1182,10 @@ struct VaporComposer: View {
         self.onNotice = onNotice
         self.onDropTargetChange = onDropTargetChange
         self.showsDropHighlight = showsDropHighlight
+        self.waveform = waveform
+        self.dictationPreview = dictationPreview
+        self.isDictating = isDictating
+        self.onDictationHoldChange = onDictationHoldChange
     }
 
     private var isDropTargeted: Bool {
@@ -1134,23 +1206,44 @@ struct VaporComposer: View {
                 onWidthChange: { width in
                     if textWidth != width { textWidth = width }
                 },
-                onDropTargetChange: { isTextDropTargeted = $0 }
+                onDropTargetChange: { isTextDropTargeted = $0 },
+                onRightOptionHoldChange: onDictationHoldChange
             )
             .frame(height: VaporComposerMetrics.height(for: text, width: textWidth))
             // The box follows the text in one step; an ambient animation would lag the caret.
             .transaction { $0.animation = nil }
 
-            if !attachments.isEmpty {
-                ComposerChipFlow(spacing: 4, lineSpacing: 4) {
-                    ForEach(attachments) { attachment in
-                        ComposerAttachmentChip(attachment: attachment, isEnabled: isEnabled) {
-                            attachments.removeAll { $0.id == attachment.id }
+            if isDictating || !dictationPreview.isEmpty {
+                HStack(spacing: 6) {
+                    VaporVoiceWaveform(levels: waveform)
+                    Text(dictationPreview.isEmpty ? "Listening… Release ⌥ to insert, or hold ⌥ and press Return to send." : dictationPreview)
+                        .font(VaporFont.regular(11.5))
+                        .foregroundStyle(VaporTheme.ink)
+                        .underline(!dictationPreview.isEmpty, color: VaporTheme.accent)
+                        .lineLimit(2)
+                }
+                .padding(.top, 2)
+                .accessibilityIdentifier("vapor.dispatch.dictationPreview")
+            }
+
+            VaporSessionSlot(.composerTextTransforms, onAction: { action in
+                guard isEnabled, let transform = ComposerTextTransform(rawValue: action) else { return }
+                text = transform.apply(to: text)
+            })
+            VaporSessionSlot(.composerTools, task: nil)
+            VaporSessionSlot(.composerChips, task: nil) {
+                if !attachments.isEmpty {
+                    ComposerChipFlow(spacing: 4, lineSpacing: 4) {
+                        ForEach(attachments) { attachment in
+                            ComposerAttachmentChip(attachment: attachment, isEnabled: isEnabled) {
+                                attachments.removeAll { $0.id == attachment.id }
+                            }
                         }
                     }
+                    .opacity(isEnabled ? 1 : 0.45)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityLabel("Attachments")
                 }
-                .opacity(isEnabled ? 1 : 0.45)
-                .accessibilityElement(children: .contain)
-                .accessibilityLabel("Attachments")
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

@@ -1,29 +1,51 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT_DIR/scripts/apple-toolchain.sh"
 CONFIGURATION="${1:-Debug}"
-BUILD_DIR="$ROOT_DIR/dist/ios-$CONFIGURATION"
+TARGET="${2:-simulator}"
+case "$CONFIGURATION" in Debug|Release) ;; *) echo "Expected Debug or Release" >&2; exit 2 ;; esac
+case "$TARGET" in
+  simulator) PLATFORM='iOS Simulator'; SDK=iphonesimulator; BUILD_DIR="$ROOT_DIR/dist/ios-$CONFIGURATION" ;;
+  device) PLATFORM=iOS; SDK=iphoneos; BUILD_DIR="$ROOT_DIR/dist/ios-device-$CONFIGURATION" ;;
+  *) echo "Expected simulator or device" >&2; exit 2 ;;
+esac
+PRODUCT="$BUILD_DIR/Build/Products/$CONFIGURATION-$SDK/Vapor.app"
 cd "$ROOT_DIR/ios"
 xcodegen generate --spec project.yml
 python3 - <<'PY'
 import plistlib
 with open('VaporIOS.entitlements', 'rb') as f:
-    assert plistlib.load(f)['aps-environment'] == '$(APNS_ENVIRONMENT)', 'XcodeGen dropped APNs entitlement'
+    signing = plistlib.load(f)
+assert signing['aps-environment'] == '$(APNS_ENVIRONMENT)', 'XcodeGen dropped APNs entitlement'
+assert signing['com.apple.security.application-groups'] == ['group.com.hraness.models']
 with open('Info.plist', 'rb') as f:
     info = plistlib.load(f)
 assert info['CFBundleVersion'] == '$(CURRENT_PROJECT_VERSION)'
 assert info['CFBundleShortVersionString'] == '$(MARKETING_VERSION)'
 PY
-xcodebuild -quiet -project VaporIOS.xcodeproj -scheme VaporIOS \
-  -configuration "$CONFIGURATION" -destination 'generic/platform=iOS Simulator' \
+# The generated app project consumes the same transitive pins as the Mac product.
+mkdir -p VaporIOS.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
+cp "$ROOT_DIR/Package.resolved" VaporIOS.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+xcodebuild -onlyUsePackageVersionsFromResolvedFile -quiet -project VaporIOS.xcodeproj -scheme VaporIOS \
+  -configuration "$CONFIGURATION" -destination "generic/platform=$PLATFORM" \
   -derivedDataPath "$BUILD_DIR" CODE_SIGNING_ALLOWED=NO build
-python3 - "$BUILD_DIR/Build/Products/$CONFIGURATION-iphonesimulator/Vapor.app/Info.plist" "$CONFIGURATION" <<'PY'
+cmp "$ROOT_DIR/Resources/Builtins/VaporSwift-NOTICES.txt" "$PRODUCT/VaporSwift-NOTICES.txt"
+cmp "$ROOT_DIR/Resources/Builtins/VaporAppCore-NOTICES.txt" "$PRODUCT/VaporAppCore-NOTICES.txt"
+cmp "$ROOT_DIR/Vendor/WhistleEngine/Resources/whistle.cact" "$PRODUCT/VaporMac_WhistleEngine.bundle/whistle.cact"
+cmp "$ROOT_DIR/Vendor/WhistleEngine/Resources/Whistle-NOTICES.txt" "$PRODUCT/VaporMac_WhistleEngine.bundle/Whistle-NOTICES.txt"
+test -s "$PRODUCT/mlx-swift_Cmlx.bundle/default.metallib"
+test -s "$PRODUCT/VaporMac_VaporML.bundle/model-catalog.json"
+python3 - "$PRODUCT/Info.plist" "$CONFIGURATION" <<'PY'
 import plistlib, sys
 with open(sys.argv[1], 'rb') as f:
     info = plistlib.load(f)
 assert info['CFBundleIdentifier'] == 'town.vapor.ios'
+assert info['BGTaskSchedulerPermittedIdentifiers'] == ['town.vapor.ios.dictation.*']
+assert info['UIBackgroundModes'] == ['processing']
+assert any('vapor' in item['CFBundleURLSchemes'] for item in info['CFBundleURLTypes'])
 assert '$(' not in info['CFBundleVersion']
 expected = 'development' if sys.argv[2] == 'Debug' else 'production'
 assert info['VaporAPNSEnvironment'] == expected
-print(f"iOS {sys.argv[2]} build and APNs configuration verified.")
+print(f"iOS {sys.argv[2]} build, bundled Metal and APNs configuration verified at {sys.argv[1]}.")
 PY

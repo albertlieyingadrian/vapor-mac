@@ -3,6 +3,7 @@ import Darwin
 import Sparkle
 import SwiftUI
 import VaporMacCore
+import VaporML
 import VaporUI
 
 /// Borderless Raycast/Linear-style floating panel anchored below the menu bar status item.
@@ -59,6 +60,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var isClosingPanel = false
     private var mainWindowController: MainWindowController?
     private var mainWindowDriver: MainWindowDriver?
+    private var readyForPageLinks = false
+    private var pendingPageLink: WorkspacePageLink?
+    private var openPageTask: Task<Void, Never>?
 
     private static var isWindowMode: Bool {
         ProcessInfo.processInfo.environment["VAPOR_MAC_WINDOW_MODE"] == "1"
@@ -86,6 +90,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     static func main() {
+        if CommandLine.arguments.dropFirst().elementsEqual(["--dictate-prompt"]) {
+            Task { @MainActor in Foundation.exit(await TerminalDictation.run()) }
+            dispatchMain()
+        }
         VaporFonts.register()
         let app = NSApplication.shared
 
@@ -128,7 +136,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
     }
 
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let link = urls.last.flatMap(WorkspacePageLink.init) else { return }
+        if readyForPageLinks { openPage(link) } else { pendingPageLink = link }
+    }
+
+    private func openPage(_ link: WorkspacePageLink) {
+        openPageTask?.cancel()
+        let client = store.client
+        openPageTask = Task { @MainActor [weak self] in
+            guard let self, self.store.allowConnections, !self.store.state.subscriptionRequired,
+                  await client.canOpenWorkspaceLink(link, knownHosts: self.store.state.hosts),
+                  !Task.isCancelled, client.mode == self.store.client.mode, !self.store.state.subscriptionRequired else { return }
+            if let host = link.hostID { self.store.selectHost(host) }
+            self.store.workspacePageHandoff = WorkspacePageHandoff(link: link, mode: client.mode)
+            self.showMainWindow(pane: .forum)
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        defer {
+            readyForPageLinks = true
+            if let link = pendingPageLink { pendingPageLink = nil; openPage(link) }
+        }
         if NotificationManager.isBundledApp {
             updaterController = SPUStandardUpdaterController(
                 startingUpdater: true,
@@ -755,6 +785,7 @@ struct RootPopoverView: View {
                 .frame(width: VaporTheme.panelWidth, height: VaporTheme.panelHeight, alignment: .topLeading)
         }
         .coordinateSpace(name: "vaporPanel")
+        .vaporSessionSlots(tasks: store.state.filteredTasks, client: store.allowConnections ? store.client : nil, hostId: store.state.selectedHostId)
         .frame(width: VaporTheme.panelWidth, height: VaporTheme.panelHeight, alignment: .top)
         .clipped()
         .background(VaporTheme.panelBg)

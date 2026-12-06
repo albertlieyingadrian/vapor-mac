@@ -1,8 +1,10 @@
+import AVFoundation
 import AppKit
 import SystemConfiguration
 import Foundation
 import Observation
 import VaporMacCore
+import VaporML
 
 enum PopoverPage: Equatable {
     case pool
@@ -62,6 +64,7 @@ final class PoolStore {
     var state = PoolState()
     var page: PopoverPage = .pool
     var selectedTab: MainTab = .home
+    var workspacePageHandoff: WorkspacePageHandoff?
     var dispatchPrompt = ""
     /// Files, images and long pasted text attached to the prompt being written.
     var composerAttachments: [ComposerAttachment] = []
@@ -151,6 +154,20 @@ final class PoolStore {
     var pluginsError: String?
     var isLoadingPlugins = false
 
+    // MARK: - `@vapor/forum` Workspace & Hold-to-Speak Live Dictation State
+    var forumSnapshot = ForumSnapshot()
+    var selectedForumThreadId: String?
+    var forumFilter = ""
+    private var dictationPending: UUID?
+    private var installingSpeech = false
+    var isDictating = false
+    var dictationPreviewText = ""
+    var dictationLevels: [Float] { dictationEngineInstance?.waveformLevels ?? [] }
+    @ObservationIgnored private var dictationHoldID: UUID?
+    @ObservationIgnored private var dictationTarget: (mode: RelayConnectionMode, host: String?)?
+    @ObservationIgnored private var dictationPrefixBeforeHold = ""
+    @ObservationIgnored private var dictationEngineInstance: RealtimeDictationEngine?
+
     private func surfaceVisibilityChanged(opened: Bool) {
         if opened {
             nowSecs = UInt64(Date().timeIntervalSince1970)
@@ -194,7 +211,7 @@ final class PoolStore {
 
     private let session: URLSession
     private let openVerificationURL: (URL) -> Void
-    private let allowConnections: Bool
+    let allowConnections: Bool
     private let storeCloudToken: (String) throws -> Void
     private let clearCloudToken: () -> Void
     private let linkCloudHost: (String, DaemonEndpoint) async throws -> Void
@@ -206,7 +223,9 @@ final class PoolStore {
     private let localResetActions: LocalResetActions?
     private let keychain = KeychainTokenStore()
     private var wsLoopTask: Task<Void, Never>?
-    private var activeSocket: URLSessionWebSocketTask?
+    private let useNativeTransport: Bool
+    private var activeConnection: SurfaceConnection?
+    private var feed = SurfaceFeed()
     private var wakeObserver: NSObjectProtocol?
     private var tickTask: Task<Void, Never>?
     private var refreshTasksTask: Task<Void, Never>?
@@ -246,7 +265,7 @@ final class PoolStore {
     }
 
     var client: VaporClient {
-        VaporClient(mode: connectionMode, session: session)
+        VaporClient(mode: connectionMode, session: session, useNativeTransport: useNativeTransport).connected(to: activeConnection)
     }
 
     init(session: URLSession? = nil, environment: [String: String]? = nil, openVerificationURL: ((URL) -> Void)? = nil,
@@ -305,6 +324,7 @@ final class PoolStore {
         config.waitsForConnectivity = false
         config.timeoutIntervalForRequest = 15
         self.session = session ?? URLSession(configuration: config)
+        self.useNativeTransport = session == nil && allowConnections
         self.openVerificationURL = openVerificationURL ?? { NSWorkspace.shared.open($0) }
         self.allowConnections = allowConnections
         self.storeCloudToken = storeCloudToken ?? { try KeychainTokenStore().save(token: $0) }
@@ -445,11 +465,15 @@ final class PoolStore {
         if connectionMode.isLocalLoopback {
             ensureBuiltInPluginsConfigured(restartDaemonIfInstalled: true)
         }
+        do { try VaporMLServer.shared.startUnixSocket() }
+        catch { recorder.record(level: .warn, event: "ml_socket_unavailable", detail: error.localizedDescription) }
         if isSignedInToCloud {
             Task { [weak self] in await self?.refreshCloudBilling() }
         }
-        wsLoopTask = Task { [weak self] in
-            await self?.runWebSocketLoop()
+        if useNativeTransport {
+            startSurfaceConnection()
+        } else {
+            refreshTasksAndProjects()
         }
         if wakeObserver == nil {
             // After sleep the socket can look open while the peer is gone; reconnect now.
@@ -457,7 +481,7 @@ final class PoolStore {
                 forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.activeSocket?.cancel(with: .goingAway, reason: nil)
+                    self?.reconnect(preservingNotice: true)
                 }
             }
         }
@@ -489,9 +513,10 @@ final class PoolStore {
         }
         refreshLocalDaemonPath()
         wsLoopTask?.cancel()
-        activeSocket?.cancel(with: .goingAway, reason: nil)
+        activeConnection?.stop()
         wsLoopTask = nil
-        activeSocket = nil
+        activeConnection = nil
+        feed = SurfaceFeed()
         refreshTasksTask?.cancel()
         refreshTasksTask = nil
         syncUsageTask?.cancel()
@@ -534,7 +559,7 @@ final class PoolStore {
         guard cloudAuthGeneration == generation, !Task.isCancelled else { return }
 
         do {
-            let localClient = VaporClient(mode: .local(endpoint), session: session)
+            let localClient = VaporClient(mode: .local(endpoint), session: session, useNativeTransport: useNativeTransport)
             let hostId = endpoint.isLocalLoopback ? (try? await localClient.fetchHosts().first?.hostId) : nil
             guard cloudAuthGeneration == generation, !Task.isCancelled else { return }
             if endpoint.isLocalLoopback && hostId == nil {
@@ -653,7 +678,11 @@ final class PoolStore {
                 let now = Date()
                 if self.lastExpiryCatchUp.map({ now.timeIntervalSince($0) > 60 }) ?? true {
                     self.lastExpiryCatchUp = now
-                    self.refreshTasksAndProjects()
+                    if self.wsLoopTask == nil && self.useNativeTransport {
+                        self.start()
+                    } else {
+                        self.refreshTasksAndProjects()
+                    }
                 }
             }
         }
@@ -822,127 +851,72 @@ final class PoolStore {
 
     // MARK: - WebSocket Loop
 
-    private func runWebSocketLoop() async {
-        var attempt = 0
-        let decoder = JSONDecoder()
-
-        while !Task.isCancelled {
-            let activeClient = client
-            guard let wsURL = activeClient.mode.wsEventsURL,
-                  let socket = try? activeClient.makeWebSocketTask() else {
-                PoolReducer.markDisconnected(state: &state)
-                notifyBadgeIfNeeded()
-                errorMessage = "Unsupported daemon endpoint. Use http:// or https://."
-                return
-            }
-
-            if attempt == 0 {
-                PoolReducer.markConnecting(state: &state)
-                notifyBadgeIfNeeded()
-            }
-
-            activeSocket = socket
-            let connectStart = Date()
-            var loggedConnect = false
-            socket.resume()
-            let heartbeat = VaporClient.startHeartbeat(on: socket)
-            defer { heartbeat.cancel() }
-
-            do {
+    private func startSurfaceConnection() {
+        do {
+            let connection = try SurfaceConnection(mode: connectionMode)
+            activeConnection = connection
+            feed = SurfaceFeed()
+            wsLoopTask = Task { [weak self] in
                 while !Task.isCancelled {
-                    let message = try await socket.receive()
-                    // Action errors stay until the person acts; live updates don't clear them.
-                    if !loggedConnect {
-                        loggedConnect = true
-                        // A failure that was only the daemon being unreachable is over now;
-                        // other action errors stay until the person reads them.
-                        if let shown = errorMessage, shown == connectionErrorMessage { errorMessage = nil }
-                        connectionErrorMessage = nil
-                        let elapsedMs = Int(Date().timeIntervalSince(connectStart) * 1000)
-                        recorder.record(level: .info, event: "ws_connected", detail: wsURL.absoluteString, ms: elapsedMs)
-                    }
-                    let data: Data
-                    switch message {
-                    case .string(let text):
-                        data = Data(text.utf8)
-                    case .data(let raw):
-                        data = raw
-                    @unknown default:
-                        continue
-                    }
-
                     do {
-                        let event = try decoder.decode(PoolEvent.self, from: data)
-                        var shouldFetchTasksAndProjects = false
-                        if case .snapshot = event {
-                            // PoolReducer.reduce transitions to .connected(hasInitialSnapshot: true)
-                            shouldFetchTasksAndProjects = true
-                        } else if case .connected = state.connection {
-                            // Already connected; preserve hasInitialSnapshot
-                        } else {
-                            PoolReducer.markConnected(state: &state)
-                            shouldFetchTasksAndProjects = true
-                        }
-                        if case .taskUpdated = event {
-                            taskMutationGeneration &+= 1
-                        } else if case .taskRemoved = event {
-                            taskMutationGeneration &+= 1
-                        }
-                        let now = UInt64(Date().timeIntervalSince1970)
-                        let eventHost = PoolEventOrigin.hostId(in: data)
-                        let intents = PoolReducer.reduce(state: &state, event: event, nowSecs: now, hostId: eventHost)
-                        notifyBadgeIfNeeded()
-                        if shouldFetchTasksAndProjects {
-                            refreshTasksAndProjects()
-                            if isPopoverOpen || isMainWindowOpen {
-                                maybeAutoSyncUsage(maxAgeSecs: 45)
-                            }
-                        }
-                        if notificationsEnabled {
-                            for intent in intents {
-                                NotificationManager.shared.post(intent)
-                            }
-                        }
+                        guard let frame = try await connection.next() else { break }
+                        guard let self, !Task.isCancelled, self.activeConnection === connection, self.connectionMode == connection.mode else { return }
+                        self.receive(frame)
                     } catch {
-                        recorder.record(level: .warn, event: "ws_decode_error", detail: error.localizedDescription)
-                        if case .connected = state.connection {
-                            // Already connected
-                        } else {
-                            PoolReducer.markConnected(state: &state)
-                            notifyBadgeIfNeeded()
-                            refreshTasksAndProjects()
-                        }
+                        guard !Task.isCancelled else { return }
+                        self?.recorder.record(level: .warn, event: "surface_frame_error", detail: error.localizedDescription)
                     }
                 }
-            } catch {
-                socket.cancel(with: .abnormalClosure, reason: nil)
-                if Task.isCancelled { return }
-                if activeSocket === socket {
-                    activeSocket = nil
-                }
-                // Back off from scratch only after a connection that held; a server that
-                // accepts and drops at once must not cause a one-second reconnect loop.
-                if loggedConnect, Date().timeIntervalSince(connectStart) > 30 {
-                    attempt = 0
-                }
-                attempt += 1
-                recorder.record(
-                    level: .warn,
-                    event: "ws_disconnected",
-                    detail: "attempt=\(attempt) error=\(error.localizedDescription)"
-                )
-                let delay = PoolReducer.markReconnecting(state: &state, attempt: attempt)
-                notifyBadgeIfNeeded()
-                refreshLocalDaemonPath()
-                // Jitter spreads reconnects when the relay restarts under many clients.
-                try? await Task.sleep(for: .seconds(delay * Double.random(in: 0.8...1.2)))
+                guard let self, self.activeConnection === connection else { return }
+                self.activeConnection = nil
+                self.wsLoopTask = nil
+                PoolReducer.markDisconnected(state: &self.state)
+                self.notifyBadgeIfNeeded()
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+            PoolReducer.markDisconnected(state: &state)
+            notifyBadgeIfNeeded()
+        }
+    }
+
+    private func receive(_ frame: SurfaceFrame) {
+        let result = feed.apply(frame, state: &state, now: UInt64(Date().timeIntervalSince1970))
+        if result.needsBaseline { activeConnection?.refresh() }
+        switch frame.change {
+        case .connected:
+            if let shown = errorMessage, shown == connectionErrorMessage { errorMessage = nil }
+            connectionErrorMessage = nil
+            recorder.record(level: .info, event: "ws_connected")
+            if isPopoverOpen || isMainWindowOpen { maybeAutoSyncUsage(maxAgeSecs: 45) }
+        case .reconnecting(let attempt, _):
+            recorder.record(level: .warn, event: "ws_disconnected", detail: "attempt=\(attempt)")
+            refreshLocalDaemonPath()
+        default: break
+        }
+        if let error = result.accessError {
+            switch error {
+            case .unauthorized where connectionMode.isCloudRelay, .httpError(statusCode: 403, _) where connectionMode.isCloudRelay:
+                state = PoolState()
+                handleCloudUnauthorized()
+            case .subscriptionRequired(let url, _): PoolReducer.markSubscriptionRequired(state: &state, upgradeURL: url)
+            default: break
             }
         }
+        if let version = result.daemonVersion { daemonVersion = version }
+        if notificationsEnabled { for intent in result.intents { NotificationManager.shared.post(intent) } }
+        notifyBadgeIfNeeded()
+    }
+
+    private func recordTaskMutation() {
+        taskMutationGeneration &+= 1
+        if let activeConnection { feed.requireTaskRefresh(activeConnection.refresh()) }
     }
 
     // MARK: - Task Dispatch & Rex Focus
 
     func refreshTasksAndProjects() {
+        if let activeConnection { activeConnection.refresh(); return }
         refreshTasksTask?.cancel()
         let startGeneration = taskMutationGeneration
         let activeClient = client
@@ -999,6 +973,7 @@ final class PoolStore {
         else { return }
         let trimmed = ComposerPrompt.assemble(text: dispatchPrompt, attachments: composerAttachments)
         let hasAttachments = !composerAttachments.isEmpty
+        let destination = client
 
         let start = Date()
         // Everything after the guard runs busy, so a second ⌘↩ during the host check is ignored.
@@ -1006,10 +981,11 @@ final class PoolStore {
             // With one Mac the picker is hidden and nothing is selected: that Mac is the target.
             var target = self.state.selectedHostId
                 ?? (self.state.hosts.count == 1 ? self.state.hosts[0].hostId : nil)
-            if hasAttachments, self.client.mode.isCloudRelay {
+            if hasAttachments, destination.mode.isCloudRelay {
                 // Attachments are sent as paths on this Mac; another Mac can't open them.
-                let thisMac = try? await VaporClient(mode: .local(self.endpoint), session: self.session)
+                let thisMac = try? await VaporClient(mode: .local(self.endpoint), session: self.session, useNativeTransport: self.useNativeTransport)
                     .fetchHosts().first?.hostId
+                guard self.connectionMode == destination.mode, !Task.isCancelled else { return }
                 guard let thisMac, target == nil || target == thisMac,
                       self.state.hosts.contains(where: { $0.hostId == thisMac }) else {
                     self.errorMessage = "Attachments are files on this Mac. Choose this Mac in the Mac picker to send them, or remove them."
@@ -1024,9 +1000,10 @@ final class PoolStore {
                 provider: self.selectedProvider,
                 hostId: target
             )
-            let resp = try await self.client.dispatchTask(req)
+            let resp = try await destination.dispatchTask(req)
+            guard destination.mode == self.connectionMode, !Task.isCancelled else { return }
             let taskId = resp.task.id
-            self.taskMutationGeneration &+= 1
+            self.recordTaskMutation()
             let now = UInt64(Date().timeIntervalSince1970)
             _ = PoolReducer.reduce(state: &self.state, event: .taskUpdated(resp.task), nowSecs: now, hostId: target)
             let elapsedMs = Int(Date().timeIntervalSince(start) * 1000)
@@ -1088,10 +1065,12 @@ final class PoolStore {
     }
 
     func dismissTask(_ task: TaskRecord) async {
+        let destination = client
         await performBusyAction {
-            let resp = try await self.client.dismissTask(id: task.id, hostId: task.hostId)
+            let resp = try await destination.dismissTask(id: task.id, hostId: task.hostId)
+            guard destination.mode == self.connectionMode, !Task.isCancelled else { return }
             if resp.dismissed {
-                self.taskMutationGeneration &+= 1
+                self.recordTaskMutation()
                 let now = UInt64(Date().timeIntervalSince1970)
                 PoolReducer.removeDismissedTask(state: &self.state, taskId: task.id, hostId: task.hostId, nowSecs: now)
                 self.notifyBadgeIfNeeded()
@@ -1111,7 +1090,7 @@ final class PoolStore {
         defer { endBusy() }
         do {
             let updated = try await client.renameTask(id: task.id, title: wanted, hostId: task.hostId)
-            taskMutationGeneration &+= 1
+            recordTaskMutation()
             let now = UInt64(Date().timeIntervalSince1970)
             _ = PoolReducer.reduce(state: &state, event: .taskUpdated(updated), nowSecs: now, hostId: task.hostId)
             recorder.record(level: .info, event: "rename_task", detail: "id=\(task.id) pinned=\(wanted != nil)")
@@ -2128,6 +2107,152 @@ final class PoolStore {
             lastReportedBadge = badge
             onBadgeChange?(badge)
         }
+    }
+
+    // MARK: - Forum & Hold-to-Speak Live Dictation Actions
+
+    private var forumConnection: ForumConnection?
+
+    func openForum() async {
+        guard allowConnections else { return }
+        let target = ForumConnection(mode: connectionMode, hostId: state.selectedHostId)
+        if target != forumConnection {
+            forumConnection = target
+            forumSnapshot = ForumSnapshot()
+            selectedForumThreadId = nil
+            forumFilter = ""
+        }
+        await refreshForum()
+    }
+
+    func refreshForum() async {
+        let target = client
+        let host = state.selectedHostId
+        guard allowConnections, isConnected else { return }
+        do {
+            let snapshot = try await target.fetchForumSnapshot(hostId: host)
+            guard !Task.isCancelled, connectionMode == target.mode, host == state.selectedHostId else { return }
+            forumSnapshot = snapshot
+        } catch {
+            guard !Task.isCancelled, connectionMode == target.mode, host == state.selectedHostId else { return }
+            showNotice(VaporNotice(tone: .warning, message: "Forum could not load. " + error.localizedDescription))
+        }
+    }
+
+    func answerForumQuestion(_ question: ForumQuestion, answer: String, keepDecision: Bool) async -> Bool {
+        let target = client
+        let host = state.selectedHostId
+        guard allowConnections, isConnected else { return false }
+        do {
+            _ = try await target.answerForumQuestion(questionId: question.id,
+                payload: ForumAnswerRequest(answer: answer, keepDecision: keepDecision), hostId: host)
+            guard connectionMode == target.mode, host == state.selectedHostId else { return false }
+            await refreshForum()
+            return true
+        } catch {
+            guard connectionMode == target.mode, host == state.selectedHostId else { return false }
+            showNotice(VaporNotice(tone: .warning, message: "Could not confirm your answer. " + error.localizedDescription))
+            return false
+        }
+    }
+
+    func postForumReply(thread: ForumThread, bodyMd: String) async -> Bool {
+        let target = client
+        let host = state.selectedHostId
+        guard allowConnections, isConnected else { return false }
+        do {
+            _ = try await target.createForumPost(ForumPostRequest(threadId: thread.id, bodyMd: bodyMd), hostId: host)
+            guard connectionMode == target.mode, host == state.selectedHostId else { return false }
+            await refreshForum()
+            return true
+        } catch {
+            guard connectionMode == target.mode, host == state.selectedHostId else { return false }
+            showNotice(VaporNotice(tone: .warning, message: "Could not confirm your reply. " + error.localizedDescription))
+            return false
+        }
+    }
+
+    func beginHoldToSpeak() {
+        guard dictationPending == nil, dictationHoldID == nil, !isDictating, !installingSpeech, isConnected else { return }
+        guard NativeSpeechBackend.isAvailable() else {
+            showNotice(VaporNotice(tone: .info, message: "Local dictation needs the Parakeet speech model (632 MB).",
+                primaryAction: VaporNoticeAction(label: "Download model") { [weak self] in
+                    guard let self, !self.installingSpeech else { return }
+                    self.installingSpeech = true
+                    self.showNotice(VaporNotice(tone: .info, message: "Downloading the speech model…"))
+                    Task {
+                        defer { self.installingSpeech = false }
+                        do {
+                            try await ModelArtifactStore.shared.installDictationModel()
+                            self.showNotice(VaporNotice(tone: .success, message: "Dictation is ready."))
+                        } catch { self.showNotice(VaporNotice(tone: .warning, message: error.localizedDescription)) }
+                    }
+                }))
+            return
+        }
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+            let request = UUID()
+            let target = (connectionMode, state.selectedHostId)
+            dictationPending = request
+            Task {
+                let granted = await AVCaptureDevice.requestAccess(for: .audio)
+                guard dictationPending == request else { return }
+                dictationPending = nil
+                guard target == (connectionMode, state.selectedHostId) else { return }
+                if granted { beginHoldToSpeak() }
+                else { showNotice(VaporNotice(tone: .warning, message: "Allow microphone access to dictate a prompt.")) }
+            }
+            return
+        }
+        let engine = RealtimeDictationEngine(backend: NativeSpeechBackend.current())
+        dictationEngineInstance = engine
+        let hold = UUID()
+        dictationHoldID = hold
+        dictationTarget = (connectionMode, state.selectedHostId)
+        dictationPrefixBeforeHold = dispatchPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        dictationPreviewText = ""
+        engine.onTranscriptUpdate = { [weak self] committed, preview in
+            guard let self, self.dictationHoldID == hold, self.dictationTarget?.mode == self.connectionMode,
+                  self.dictationTarget?.host == self.state.selectedHostId else { return }
+            let prefix = self.dictationPrefixBeforeHold
+            if !committed.isEmpty {
+                self.dispatchPrompt = prefix.isEmpty ? committed : "\(prefix) \(committed)"
+            }
+            self.dictationPreviewText = preview
+        }
+        do {
+            try engine.startMicrophoneCapture()
+            isDictating = true
+            recorder.record(level: .info, event: "dictation_started")
+        } catch {
+            dictationHoldID = nil
+            dictationTarget = nil
+            isDictating = false
+            dictationPreviewText = ""
+            showNotice(VaporNotice(tone: .warning, message: "Microphone unavailable for hold-to-speak."))
+        }
+    }
+
+    func endHoldToSpeak(submit: Bool = false) async {
+        dictationPending = nil
+        guard isDictating, let hold = dictationHoldID, let target = dictationTarget,
+              let engine = dictationEngineInstance else { return }
+        let prefix = dictationPrefixBeforeHold
+        isDictating = false
+        let committed = await engine.finishRecording()
+        guard dictationHoldID == hold else { return }
+        dictationHoldID = nil
+        dictationTarget = nil
+        dictationPreviewText = ""
+        guard target.mode == connectionMode, target.host == state.selectedHostId else { return }
+        if !committed.isEmpty {
+            dispatchPrompt = prefix.isEmpty ? committed : "\(prefix) \(committed)"
+        }
+        if let error = engine.lastError {
+            showNotice(VaporNotice(tone: .warning, message: "Dictation failed. " + error))
+        }
+        recorder.record(level: .info, event: "dictation_finished", detail: "chars=\(committed.count)")
+        if submit, !committed.isEmpty, engine.lastError == nil, DispatchBar.canDispatch(self) { await dispatchTask() }
     }
 }
 

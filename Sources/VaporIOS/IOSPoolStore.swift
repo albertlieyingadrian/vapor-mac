@@ -7,6 +7,7 @@ enum IOSTab: String, CaseIterable, Hashable, Sendable {
     case tasks
     case pool
     case hosts
+    case forum
     case settings
 }
 
@@ -15,8 +16,23 @@ enum IOSTab: String, CaseIterable, Hashable, Sendable {
 final class IOSPoolStore {
     /// The shown error, when it came from the relay being unreachable.
     private var connectionErrorMessage: String?
+    private struct SavedSessions: Codable, Sendable {
+        let tasks: [TaskRecord]
+        let projects: [ProjectInfo]
+        let hosts: [HostSummary]
+        let confirmedAt: UInt64
+    }
     var state = PoolState()
+    var cachedSessionsAt: UInt64?
+    private var liveSessionsReceived = false
+    private var saveViewsTask: Task<Void, Never>?
+    var confirmedCache: PairedDeviceCache? {
+        isPreview || state.subscriptionRequired ? nil : PairedDeviceCache(mode: client.mode)
+    }
+    var workspacePageHandoff: WorkspacePageHandoff?
+    private var openPageTask: Task<Void, Never>?
     var selectedTab: IOSTab = .tasks
+    var inspectedTaskIdentity: String?
     var pushTaskId: String?
     var nowSecs: UInt64 = UInt64(Date().timeIntervalSince1970)
     var isBusy = false
@@ -38,13 +54,16 @@ final class IOSPoolStore {
     private let keychain = KeychainTokenStore()
     private let session: URLSession
     private var wsLoopTask: Task<Void, Never>?
-    private var activeSocket: URLSessionWebSocketTask?
-    private var refreshTask: Task<Void, Never>?
+    private var activeConnection: SurfaceConnection?
+    private var sceneActive = false
+    private var activeReplica: PairedOfflineWorkspace?
+    private var replicaTask: Task<Void, Never>?
+    private var replicaSuspension: Task<Void, Never>?
+    private var feed = SurfaceFeed()
     private var tickTask: Task<Void, Never>?
     private var authPollTask: Task<Void, Never>?
     private var authGeneration = UUID()
     private var inFlightCount = 0
-    private var taskMutationGeneration: UInt64 = 0
 
     var isSignedIn: Bool {
         guard let cloudToken else { return false }
@@ -61,7 +80,7 @@ final class IOSPoolStore {
             baseURL: RelayConnectionMode.defaultCloudRelayURL,
             token: cloudToken ?? ""
         )
-        return VaporClient(mode: mode, session: session)
+        return VaporClient(mode: mode, session: session, useNativeTransport: !isPreview).connected(to: activeConnection)
     }
 
     init() {
@@ -74,6 +93,17 @@ final class IOSPoolStore {
         self.session = URLSession(configuration: config)
         self.recorder = FlightRecorder(logFileURL: FlightRecorder.defaultLogFileURL())
         self.cloudToken = KeychainTokenStore().load()
+        let expectedToken = self.cloudToken
+        if let cache = self.confirmedCache {
+            Task { [weak self] in
+                guard let rows = await cache.load(SavedSessions.self, name: "sessions"), let self,
+                      self.cloudToken == expectedToken, !self.liveSessionsReceived, !self.state.subscriptionRequired else { return }
+                self.state.tasks = rows.tasks
+                self.state.hosts = rows.hosts
+                self.state.projects = rows.projects
+                self.cachedSessionsAt = rows.confirmedAt
+            }
+        }
         self.recorder.record(level: .info, event: "ios_app_initialized", detail: "signedIn=\(self.cloudToken != nil)")
     }
 
@@ -92,6 +122,7 @@ final class IOSPoolStore {
     // MARK: - Lifecycle
 
     func handleSceneBecameActive() {
+        sceneActive = true
         guard !isPreview else { return }
         nowSecs = UInt64(Date().timeIntervalSince1970)
         startTickTimer()
@@ -108,17 +139,16 @@ final class IOSPoolStore {
     }
 
     func handleSceneDidEnterBackground() {
+        sceneActive = false
         stopTickTimer()
         stopConnection()
     }
 
     func start() {
         guard !isPreview else { return }
-        guard isSignedIn, wsLoopTask == nil else { return }
-        wsLoopTask = Task { [weak self] in
-            await self?.runWebSocketLoop()
-        }
-        refreshAll()
+        guard sceneActive, isSignedIn, wsLoopTask == nil else { return }
+        startSurfaceConnection()
+        startReplica()
     }
 
     func reconnect() {
@@ -128,14 +158,53 @@ final class IOSPoolStore {
         if isSignedIn { start() }
     }
 
+    private func startReplica() {
+        guard !isPreview, sceneActive, isSignedIn, !state.subscriptionRequired, replicaTask == nil else { return }
+        let mode = client.mode, suspension = replicaSuspension
+        guard let replica = try? PairedOfflineWorkspace.open(for: mode) else { return }
+        activeReplica = replica
+        replicaTask = Task { [weak self] in
+            await suspension?.value
+            guard !Task.isCancelled, self?.client.mode == mode else { return }
+            await replica.runWhileActive()
+        }
+    }
+
+    func handleReplicaSuspension(_ notification: Notification) {
+        guard !isPreview, isSignedIn, let source = notification.object as? PairedOfflineWorkspace,
+              let current = try? PairedOfflineWorkspace.open(for: client.mode), source === current else { return }
+        if notification.userInfo?["accessInvalidated"] as? Bool == true {
+            endPairing(revokeRemote: false)
+            return
+        }
+        guard let status = notification.userInfo?["status"] as? Int else { return }
+        switch status {
+        case 401, 403: endPairing(revokeRemote: false)
+        case 402: handleActionError(VaporClient.classifyHTTPError(statusCode: status, data: Data()))
+        default: break
+        }
+    }
+
+    private func suspendReplica() {
+        replicaTask?.cancel()
+        replicaTask = nil
+        activeReplica = nil
+        guard !isPreview, isSignedIn, let replica = try? PairedOfflineWorkspace.open(for: client.mode) else { return }
+        replicaSuspension = Task { [weak self] in
+            do { try await replica.suspendAccess() }
+            catch { self?.recorder.record(level: .warn, event: "replica_access_suspend_failed") }
+        }
+    }
+
     private func stopConnection() {
+        replicaTask?.cancel()
+        replicaTask = nil
+        activeReplica = nil
         wsLoopTask?.cancel()
-        activeSocket?.cancel(with: .goingAway, reason: nil)
+        activeConnection?.stop()
         wsLoopTask = nil
-        activeSocket = nil
-        refreshTask?.cancel()
-        refreshTask = nil
-        taskMutationGeneration &+= 1
+        activeConnection = nil
+        feed = SurfaceFeed()
     }
 
     // MARK: - Sign In / Sign Out (`vapor.town`)
@@ -181,7 +250,32 @@ final class IOSPoolStore {
         deviceAuth = nil
     }
 
-    func signOut() {
+    private func clearConfirmedViews() {
+        saveViewsTask?.cancel()
+        if !isPreview { PairedDeviceCache(mode: client.mode)?.clear() }
+        cachedSessionsAt = nil
+        liveSessionsReceived = false
+    }
+
+    private func confirmSessions() {
+        guard let cache = confirmedCache else { return }
+        liveSessionsReceived = true
+        cachedSessionsAt = nil
+        saveViewsTask?.cancel()
+        let saved = SavedSessions(tasks: state.tasks, projects: state.projects, hosts: state.hosts, confirmedAt: nowSecs)
+        saveViewsTask = Task {
+            do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+            cache.save(saved, name: "sessions")
+        }
+    }
+
+    func signOut() { endPairing(revokeRemote: true) }
+
+    private func endPairing(revokeRemote: Bool) {
+        suspendReplica()
+        clearConfirmedViews()
+        inspectedTaskIdentity = nil
+        pushTaskId = nil
         guard !isPreview else {
             cloudToken = nil
             billing = nil
@@ -192,7 +286,7 @@ final class IOSPoolStore {
         }
         cancelSignIn()
         stopConnection()
-        if let token = cloudToken {
+        if revokeRemote, let token = cloudToken {
             let previousClient = client
             Task { [weak self] in
                 do { try await previousClient.revokeCurrentDevice(token: token) }
@@ -222,13 +316,16 @@ final class IOSPoolStore {
             guard cloudToken == token, !Task.isCancelled else { return }
             billing = status
             if status.subscriptionRequired {
+                suspendReplica()
+                clearConfirmedViews()
                 let url = status.upgradeUrl.flatMap(URL.init(string:)) ?? RelayConnectionMode.defaultPricingURL
                 PoolReducer.markSubscriptionRequired(state: &state, upgradeURL: url)
             } else {
                 PoolReducer.clearSubscriptionRequired(state: &state)
+                startReplica()
             }
         } catch VaporClientError.unauthorized {
-            if cloudToken == token { signOut() }
+            if cloudToken == token { endPairing(revokeRemote: false) }
         } catch {
             recorder.record(level: .warn, event: "ios_billing_failed", detail: error.localizedDescription)
         }
@@ -302,6 +399,19 @@ final class IOSPoolStore {
         recorder.record(level: .warn, event: "apns_registration_error", detail: message)
     }
 
+    func openWorkspaceURL(_ url: URL) {
+        guard !isPreview, isSignedIn, !state.subscriptionRequired, let link = WorkspacePageLink(url) else { return }
+        openPageTask?.cancel()
+        let target = client
+        openPageTask = Task { @MainActor [weak self] in
+            guard let self, await target.canOpenWorkspaceLink(link, knownHosts: self.state.hosts),
+                  !Task.isCancelled, target.mode == self.client.mode, !self.state.subscriptionRequired else { return }
+            if let host = link.hostID { self.selectHost(host) }
+            self.workspacePageHandoff = WorkspacePageHandoff(link: link, mode: target.mode)
+            self.selectedTab = .forum
+        }
+    }
+
     func handlePushRoute(_ route: PushRoute) {
         selectedTab = route.destination == .pool ? .pool : .tasks
         state.selectedHostId = route.hostId
@@ -333,135 +443,59 @@ final class IOSPoolStore {
 
     // MARK: - WebSocket & Relay Actions
 
-    private func runWebSocketLoop() async {
-        var attempt = 0
-        let decoder = JSONDecoder()
-
-        while !Task.isCancelled {
-            guard isSignedIn else { return }
-            let activeClient = client
-            guard let socket = try? activeClient.makeWebSocketTask() else {
-                PoolReducer.markDisconnected(state: &state)
-                return
-            }
-
-            if attempt == 0 {
-                PoolReducer.markConnecting(state: &state)
-            }
-
-            activeSocket = socket
-            let connectStart = Date()
-            var receivedMessage = false
-            socket.resume()
-            let heartbeat = VaporClient.startHeartbeat(on: socket)
-            defer { heartbeat.cancel() }
-
-            do {
+    private func startSurfaceConnection() {
+        do {
+            let connection = try SurfaceConnection(mode: client.mode)
+            activeConnection = connection
+            feed = SurfaceFeed()
+            wsLoopTask = Task { [weak self] in
                 while !Task.isCancelled {
-                    let message = try await socket.receive()
-                    // Action errors stay until the person acts; only one caused by the
-                    // relay being unreachable clears once updates flow again.
-                    if !receivedMessage, let shown = errorMessage, shown == connectionErrorMessage {
-                        errorMessage = nil
-                        connectionErrorMessage = nil
-                    }
-                    receivedMessage = true
-                    let data: Data
-                    switch message {
-                    case .string(let text):
-                        data = Data(text.utf8)
-                    case .data(let raw):
-                        data = raw
-                    @unknown default:
-                        continue
-                    }
-
-                    if let event = try? decoder.decode(PoolEvent.self, from: data) {
-                        if case .taskUpdated = event { taskMutationGeneration &+= 1 }
-                        if case .taskRemoved = event { taskMutationGeneration &+= 1 }
-                        var shouldRefresh = false
-                        if case .snapshot = event {
-                            shouldRefresh = true
-                        } else if case .connected = state.connection {
-                            // Already connected
-                        } else {
-                            PoolReducer.markConnected(state: &state)
-                            shouldRefresh = true
-                        }
-                        let now = UInt64(Date().timeIntervalSince1970)
-                        let eventHost = PoolEventOrigin.hostId(in: data)
-                        _ = PoolReducer.reduce(state: &state, event: event, nowSecs: now, hostId: eventHost)
-                        if shouldRefresh {
-                            refreshAll()
-                        }
+                    do {
+                        guard let frame = try await connection.next() else { break }
+                        guard let self, !Task.isCancelled, self.activeConnection === connection, self.client.mode == connection.mode else { return }
+                        await self.receive(frame)
+                    } catch {
+                        guard !Task.isCancelled else { return }
+                        self?.recorder.record(level: .warn, event: "surface_frame_error", detail: error.localizedDescription)
                     }
                 }
-            } catch {
-                socket.cancel(with: .abnormalClosure, reason: nil)
-                if Task.isCancelled { return }
-                if activeSocket === socket {
-                    activeSocket = nil
-                }
-                if receivedMessage, Date().timeIntervalSince(connectStart) > 30 {
-                    attempt = 0
-                }
-                attempt += 1
-                await refreshBilling()
-                guard isSignedIn, !Task.isCancelled else { return }
-                let delay = PoolReducer.markReconnecting(state: &state, attempt: attempt)
-                recorder.record(level: .warn, event: "ios_ws_disconnected", detail: "attempt=\(attempt)")
-                try? await Task.sleep(for: .seconds(delay * Double.random(in: 0.8...1.2)))
+                guard let self, self.activeConnection === connection else { return }
+                self.activeConnection = nil
+                self.wsLoopTask = nil
+                PoolReducer.markDisconnected(state: &self.state)
             }
+        } catch {
+            errorMessage = error.localizedDescription
+            PoolReducer.markDisconnected(state: &state)
         }
     }
 
-    func refreshAll() {
-        guard !isPreview else { return }
-        guard isSignedIn else { return }
-        refreshTask?.cancel()
-        let activeClient = client
-        let startGeneration = taskMutationGeneration
-        refreshTask = Task { [weak self] in
-            guard let self else { return }
-            async let snapshotRes: Result<PoolSnapshot, Error> = {
-                do { return .success(try await activeClient.fetchSnapshot()) } catch { return .failure(error) }
-            }()
-            async let tasksRes: Result<[TaskRecord], Error> = {
-                do { return .success(try await activeClient.fetchTasks()) } catch { return .failure(error) }
-            }()
-            async let projectsRes: Result<[ProjectInfo], Error> = {
-                do { return .success(try await activeClient.fetchProjects()) } catch { return .failure(error) }
-            }()
-            async let hostsRes: Result<[HostSummary], Error> = {
-                do { return .success(try await activeClient.fetchHosts()) } catch { return .failure(error) }
-            }()
-
-            let (snap, tasks, projects, hosts) = await (snapshotRes, tasksRes, projectsRes, hostsRes)
-            guard !Task.isCancelled else { return }
-
-            for err in [snap.failureError, tasks.failureError, projects.failureError, hosts.failureError].compactMap({ $0 }) {
-                if case VaporClientError.subscriptionRequired(let upgradeURL, _) = err {
-                    PoolReducer.markSubscriptionRequired(state: &self.state, upgradeURL: upgradeURL)
-                } else if case VaporClientError.unauthorized = err {
-                    self.signOut()
-                    return
-                }
-            }
-
-            if case .success(let snapshot) = snap {
-                let now = UInt64(Date().timeIntervalSince1970)
-                _ = PoolReducer.reduce(state: &self.state, event: .snapshot(snapshot), nowSecs: now)
-            }
-            if case .success(let list) = tasks, self.taskMutationGeneration == startGeneration {
-                PoolReducer.setTasks(state: &self.state, tasks: list)
-            }
-            if case .success(let list) = projects {
-                PoolReducer.setProjects(state: &self.state, projects: list)
-            }
-            if case .success(let list) = hosts {
-                PoolReducer.setHosts(state: &self.state, hosts: list)
-            }
+    private func receive(_ frame: SurfaceFrame) async {
+        let update = feed.apply(frame, state: &state, now: nowSecs)
+        if update.needsBaseline { activeConnection?.refresh() }
+        if case .httpError(statusCode: 403, _) = update.accessError {
+            endPairing(revokeRemote: false)
+            return
         }
+        if let error = update.accessError, handleReadAccessError(error) { return }
+        if update.confirmedTasks || (liveSessionsReceived && update.confirmedCatalog) { confirmSessions() }
+        switch frame.change {
+        case .syncDelta(let sequence):
+            await activeReplica?.wakeForRelay(through: sequence)
+        case .connected:
+            if let shown = errorMessage, shown == connectionErrorMessage { errorMessage = nil }
+            connectionErrorMessage = nil
+            await activeReplica?.wakeForRelay(through: nil)
+        case .reconnecting(let attempt, _):
+            recorder.record(level: .warn, event: "ios_ws_disconnected", detail: "attempt=\(attempt)")
+        default: break
+        }
+    }
+
+    func refreshAll() { activeConnection?.refresh() }
+
+    private func recordTaskMutation() {
+        if let activeConnection { feed.requireTaskRefresh(activeConnection.refresh()) }
     }
 
     func selectHost(_ hostId: String?) {
@@ -477,6 +511,7 @@ final class IOSPoolStore {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
 
+        let target = client
         beginBusy()
         defer { endBusy() }
         do {
@@ -487,30 +522,33 @@ final class IOSPoolStore {
                 provider: provider,
                 hostId: hostId
             )
-            let resp = try await client.dispatchTask(req)
-            taskMutationGeneration &+= 1
+            let resp = try await target.dispatchTask(req)
+            guard !Task.isCancelled, target.mode == client.mode else { return false }
+            recordTaskMutation()
             let now = UInt64(Date().timeIntervalSince1970)
-            _ = PoolReducer.reduce(state: &state, event: .taskUpdated(resp.task), nowSecs: now)
+            _ = PoolReducer.reduce(state: &state, event: .taskUpdated(resp.task), nowSecs: now, hostId: hostId)
             refreshAll()
             return true
         } catch {
-            handleActionError(error)
+            if !Task.isCancelled, target.mode == client.mode { handleActionError(error) }
             return false
         }
     }
 
     func dismissTask(_ task: TaskRecord) async {
+        let target = client
         beginBusy()
         defer { endBusy() }
         do {
-            let resp = try await client.dismissTask(id: task.id, hostId: task.hostId)
+            let resp = try await target.dismissTask(id: task.id, hostId: task.hostId)
+            guard !Task.isCancelled, target.mode == client.mode else { return }
             if resp.dismissed {
-                taskMutationGeneration &+= 1
+                recordTaskMutation()
                 let now = UInt64(Date().timeIntervalSince1970)
                 PoolReducer.removeDismissedTask(state: &state, taskId: task.id, hostId: task.hostId, nowSecs: now)
             }
         } catch {
-            handleActionError(error)
+            if !Task.isCancelled, target.mode == client.mode { handleActionError(error) }
         }
     }
 
@@ -621,12 +659,24 @@ final class IOSPoolStore {
         isBusy = inFlightCount > 0
     }
 
+    @discardableResult
+    func handleReadAccessError(_ error: Error) -> Bool {
+        switch error {
+        case VaporClientError.subscriptionRequired, VaporClientError.unauthorized:
+            handleActionError(error)
+            return true
+        default: return false
+        }
+    }
+
     private func handleActionError(_ error: Error) {
         if case VaporClientError.subscriptionRequired(let upgradeURL, let message) = error {
+            suspendReplica()
+            clearConfirmedViews()
             PoolReducer.markSubscriptionRequired(state: &state, upgradeURL: upgradeURL)
             errorMessage = message ?? error.localizedDescription
         } else if case VaporClientError.unauthorized = error {
-            signOut()
+            endPairing(revokeRemote: false)
         } else {
             errorMessage = error.localizedDescription
             connectionErrorMessage = error is URLError ? errorMessage : nil

@@ -14,13 +14,18 @@ struct SessionDetailView: View {
     @State private var showsWholePrompt = false
 
     private var mark: TaskMark { TaskPresentation.mark(for: task) }
+    private func handleSlotAction(_ id: String) {
+        SessionActions.handleSlotAction(id, task: task, store: store)
+    }
+
     private var canOpen: Bool { SessionActions.canOpenInRex(task) }
 
     var body: some View {
         VaporSmoothScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                if let attention = task.attention, task.needsYou {
-                    attentionCard(attention)
+                VaporSessionSlot(.sessionDetailHeaderVisual, task: task)
+                VaporSessionSlot(.sessionDetailAttentionCard, task: task, onAction: handleSlotAction) {
+                    if let attention = task.attention, task.needsYou { attentionCard(attention) }
                 }
                 // A waiting session's card already says its state and for how long.
                 if !task.needsYou {
@@ -30,6 +35,8 @@ struct SessionDetailView: View {
                     promptBlock
                 }
                 factsBlock
+                VaporSessionSlot(.sessionDetailBodyCards, task: task, onAction: handleSlotAction)
+                VaporSessionSlot(.sessionDetailFooter, task: task, onAction: handleSlotAction)
             }
             .padding(.horizontal, MainWindowMetrics.detailPadding)
             .padding(.top, 18)
@@ -40,7 +47,7 @@ struct SessionDetailView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         // A different session starts folded and uncopied.
-        .id(task.id)
+        .id(task.hostIdentity)
     }
 
     // MARK: - Needs you
@@ -292,12 +299,21 @@ struct SessionHeaderView: View {
     @FocusState private var renameFocused: Bool
     @State private var titleHovered = false
 
-    private var isRenaming: Bool { model.renamingTaskId == task.id }
+    private var isRenaming: Bool { model.renamingTaskId == task.hostIdentity }
 
     var body: some View {
+        let headerVisualSlot = VaporAppCoreBridge.shared.evaluateTaskSlot(.sessionDetailHeaderVisual, task: task)
+        let slotNum = ProviderPaletteSlot.slot(for: task.provider).rawValue
+
         HStack(spacing: 8) {
-            SessionMarkView(mark: TaskPresentation.mark(for: task))
-                .frame(width: 14, height: 15)
+            VaporSlotRenderer(
+                node: headerVisualSlot,
+                fallbackSeed: "\(task.id):\(task.title)",
+                providerSlot: slotNum
+            ) {
+                SessionMarkView(mark: TaskPresentation.mark(for: task))
+                    .frame(width: 14, height: 15)
+            }
 
             if isRenaming {
                 renameField

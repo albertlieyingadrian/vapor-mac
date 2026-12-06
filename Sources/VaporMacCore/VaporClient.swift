@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(VaporCoreBindings)
+import VaporCoreBindings
+#endif
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -7,6 +10,7 @@ import FoundationNetworking
 public enum VaporClientError: Error, Equatable, LocalizedError, Sendable {
     case invalidURL
     case invalidResponse
+    case transportUnavailable
     case unauthorized
     case subscriptionRequired(upgradeURL: URL?, message: String?)
     case conflict(activeSessions: UInt32)
@@ -16,6 +20,7 @@ public enum VaporClientError: Error, Equatable, LocalizedError, Sendable {
         switch self {
         case .invalidURL:
             return "Invalid Vapor endpoint URL."
+        case .transportUnavailable: return "The configured host could not be reached."
         case .invalidResponse:
             return "Invalid response from server."
         case .unauthorized:
@@ -35,6 +40,15 @@ public struct VaporClient: Sendable {
     public let mode: RelayConnectionMode
     public let cloudBaseURL: URL
     #if os(macOS) || os(iOS)
+    private let useNativeTransport: Bool
+    #if canImport(VaporCoreBindings)
+    private var liveConnection: SurfaceConnection?
+    public func connected(to connection: SurfaceConnection?) -> Self {
+        var client = self
+        if connection?.mode == mode { client.liveConnection = connection }
+        return client
+    }
+    #endif
     private let session: URLSession
     #endif
 
@@ -42,9 +56,11 @@ public struct VaporClient: Sendable {
     public init(
         mode: RelayConnectionMode,
         cloudBaseURL: URL = RelayConnectionMode.defaultCloudBaseURL,
-        session: URLSession? = nil
+        session: URLSession? = nil,
+        useNativeTransport: Bool? = nil
     ) {
         self.mode = mode
+        self.useNativeTransport = useNativeTransport ?? (session == nil)
         self.cloudBaseURL = cloudBaseURL
         if let session {
             self.session = session
@@ -72,13 +88,17 @@ public struct VaporClient: Sendable {
         guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
             return nil
         }
-        let basePath = components.path.hasSuffix("/")
-            ? String(components.path.dropLast())
-            : components.path
+        let basePath = components.percentEncodedPath.hasSuffix("/")
+            ? String(components.percentEncodedPath.dropLast())
+            : components.percentEncodedPath
         let normalizedPath = path.hasPrefix("/") ? path : "/\(path)"
-        components.path = basePath + normalizedPath
+        // Dynamic path segments have already been percent-escaped by encodePathSegment.
+        guard let encoded = URLComponents(string: normalizedPath), encoded.host == nil, encoded.query == nil, encoded.fragment == nil else { return nil }
+        components.percentEncodedPath = basePath + encoded.percentEncodedPath
         if !queryItems.isEmpty {
             components.queryItems = queryItems
+            // Both Axum and URLSearchParams decode a literal plus in a query as a space.
+            components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         }
         return components.url
     }
@@ -91,6 +111,10 @@ public struct VaporClient: Sendable {
 
     /// Builds a REST URL targeting either the local `vapord` daemon or `vapor.town` Cloud Relay.
     public func buildURL(path: String, queryItems: [URLQueryItem] = []) -> URL? {
+        if case .local(let endpoint) = mode, endpoint.unixSocketPath != nil {
+            // The path is carried in a private scheme. Only the Rust Unix transport can send it.
+            return Self.joinURL(baseURL: URL(string: "vapor-unix://daemon")!, path: path, queryItems: queryItems)
+        }
         guard let baseURL = mode.httpBaseURL else { return nil }
         return Self.joinURL(baseURL: baseURL, path: path, queryItems: queryItems)
     }
@@ -198,38 +222,143 @@ public struct VaporClient: Sendable {
         hostId.map { [URLQueryItem(name: "host_id", value: $0)] } ?? []
     }
 
+    // MARK: - Pure Request Builders for ML, Forum, Blobs & D1/R2 Sync (Linux + macOS + iOS)
+
+    public func buildMLTranscribeRequest(_ payload: MLTranscribeRequest) throws -> URLRequest {
+        try buildMLRequest("transcribe", payload)
+    }
+
+    public func buildMLEmbedRequest(_ payload: MLEmbedRequest) throws -> URLRequest {
+        try buildMLRequest("embed", payload)
+    }
+
+    public func buildMLDecideRequest(_ payload: MLDecideRequest) throws -> URLRequest {
+        try buildMLRequest("decide", payload)
+    }
+
+    public func buildMLCompleteRequest(_ payload: MLCompleteRequest) throws -> URLRequest {
+        try buildMLRequest("complete", payload)
+    }
+
+    public func buildMLIconRequest(_ payload: MLIconRequest) throws -> URLRequest {
+        try buildMLRequest("icon", payload)
+    }
+
+    private func buildMLRequest<T: Encodable>(_ operation: String, _ payload: T) throws -> URLRequest {
+        var request = try buildRequest(method: "POST", path: "/v1/ml/" + operation, body: JSONEncoder().encode(payload))
+        // The first Clef request also compiles its Core ML packages on this device.
+        request.timeoutInterval = operation == "decide" || operation == "complete" ? 180 : 60
+        return request
+    }
+
+    public func buildWorkspacePageRequest(_ page: InstalledWorkspacePage, hostId: String? = nil) throws -> URLRequest {
+        _ = try InstalledWorkspacePage.checked([page])
+        guard !mode.isCloudRelay || hostId?.isEmpty == false else { throw VaporClientError.invalidURL }
+        return try buildRequest(method: "GET", path: "/v1/ui/pages/" + page.id,
+            queryItems: hostQuery(hostId) + [URLQueryItem(name: "plugin_id", value: page.pluginId)])
+    }
+
+    public func buildSessionHistoryRequest(hostId: String?, query: String, before: SessionHistoryCursor?) throws -> URLRequest {
+        guard !mode.isCloudRelay || hostId?.isEmpty == false, query.utf8.count <= 256, before?.isValid != false else {
+            throw VaporClientError.invalidURL
+        }
+        var items = hostQuery(hostId) + [URLQueryItem(name: "limit", value: "25")]
+        if !query.isEmpty { items.append(URLQueryItem(name: "q", value: query)) }
+        if let before {
+            items.append(URLQueryItem(name: "before_updated_at", value: before.updatedAtSecs))
+            items.append(URLQueryItem(name: "before_id", value: before.id))
+        }
+        return try buildRequest(method: "GET", path: "/v1/history/tasks", queryItems: items)
+    }
+
+    public func buildForumSnapshotRequest(project: String? = nil, hostId: String? = nil) throws -> URLRequest {
+        var query = hostQuery(hostId)
+        if let project, !project.isEmpty {
+            query.append(URLQueryItem(name: "project", value: project))
+        }
+        return try buildRequest(method: "GET", path: "/v1/forum/snapshot", queryItems: query)
+    }
+
+    public func buildForumThreadsRequest(project: String? = nil, hostId: String? = nil) throws -> URLRequest {
+        var query = hostQuery(hostId)
+        if let project, !project.isEmpty {
+            query.append(URLQueryItem(name: "project", value: project))
+        }
+        return try buildRequest(method: "GET", path: "/v1/forum/threads", queryItems: query)
+    }
+
+    public func buildForumPostCreateRequest(_ payload: ForumPostRequest, hostId: String? = nil) throws -> URLRequest {
+        try buildRequest(
+            method: "POST",
+            path: "/v1/forum/posts",
+            queryItems: hostQuery(hostId),
+            body: JSONEncoder().encode(payload)
+        )
+    }
+
+    public func buildForumAnswerQuestionRequest(
+        questionId: String,
+        payload: ForumAnswerRequest,
+        hostId: String? = nil
+    ) throws -> URLRequest {
+        let encoded = Self.encodePathSegment(questionId)
+        return try buildRequest(
+            method: "POST",
+            path: "/v1/forum/questions/\(encoded)/answer",
+            queryItems: hostQuery(hostId),
+            body: JSONEncoder().encode(payload)
+        )
+    }
+
+    public func buildBlobFetchRequest(sha256: String, hostId: String? = nil) throws -> URLRequest {
+        let clean = sha256.hasPrefix("sha256:") ? String(sha256.dropFirst("sha256:".count)) : sha256
+        let encoded = Self.encodePathSegment(clean)
+        var request = try buildRequest(method: "GET", path: "/v1/blobs/\(encoded)", queryItems: hostQuery(hostId))
+        request.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
+        return request
+    }
+
+    public func buildBlobUploadRequest(sha256: String, data: Data, mimeType: String = "image/png") throws -> URLRequest {
+        let clean = sha256.hasPrefix("sha256:") ? String(sha256.dropFirst("sha256:".count)) : sha256
+        let encoded = Self.encodePathSegment(clean)
+        guard let url = buildURL(path: "/v1/blobs/\(encoded)") else {
+            throw VaporClientError.invalidURL
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "PUT"
+        request.httpBody = data
+        request.setValue(mimeType, forHTTPHeaderField: "Content-Type")
+        if let token = mode.bearerToken {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        return request
+    }
+
+    public func buildSyncPushRequest(_ payload: SyncPushRequest, token: String? = nil) throws -> URLRequest {
+        try buildCloudRequest(
+            method: "POST",
+            path: "/api/relay/v1/sync/push",
+            bearerToken: token,
+            body: JSONEncoder().encode(payload)
+        )
+    }
+
+    public func buildSyncPullRequest(_ payload: SyncPullRequest, token: String? = nil) throws -> URLRequest {
+        try buildCloudRequest(
+            method: "POST",
+            path: "/api/relay/v1/sync/pull",
+            bearerToken: token,
+            body: JSONEncoder().encode(payload)
+        )
+    }
+
+    public func buildSyncQuotaRequest(token: String? = nil) throws -> URLRequest {
+        try buildCloudRequest(method: "GET", path: "/api/relay/v1/sync/quota", bearerToken: token)
+    }
+
     // MARK: - Async Network Operations (macOS + iOS)
 
     #if os(macOS) || os(iOS)
-    public func makeWebSocketTask() throws -> URLSessionWebSocketTask {
-        let request = try buildWebSocketRequest()
-        return session.webSocketTask(with: request)
-    }
-
-    /// Pings `socket` every `interval` and cancels it when a pong doesn't arrive within
-    /// `timeout`, so a half-open connection (sleep, network change) surfaces as a receive
-    /// error and reconnects instead of showing stale data as connected.
-    public static func startHeartbeat(
-        on socket: URLSessionWebSocketTask,
-        interval: Duration = .seconds(30),
-        timeout: Duration = .seconds(10)
-    ) -> Task<Void, Never> {
-        Task.detached {
-            while !Task.isCancelled {
-                try? await Task.sleep(for: interval)
-                if Task.isCancelled { return }
-                let pong = PongFlag()
-                socket.sendPing { error in if error == nil { pong.set() } }
-                try? await Task.sleep(for: timeout)
-                if Task.isCancelled { return }
-                if !pong.isSet {
-                    socket.cancel(with: .goingAway, reason: nil)
-                    return
-                }
-            }
-        }
-    }
-
     public func fetchHealth() async throws -> HealthResponse {
         try await sendDecoded(method: "GET", path: "/v1/health")
     }
@@ -249,6 +378,17 @@ public struct VaporClient: Sendable {
 
     public func fetchTasks() async throws -> [TaskRecord] {
         try await sendDecoded(method: "GET", path: "/v1/tasks")
+    }
+
+    public func fetchSessionHistory(hostId: String?, query: String, before: SessionHistoryCursor?) async throws -> SessionHistoryPage {
+        let request = try buildSessionHistoryRequest(hostId: hostId, query: query, before: before)
+        let data = try await executeRaw(request, responseLimit: 512 * 1024)
+        let page = try JSONDecoder().decode(SessionHistoryPage.self, from: data)
+        let ids = Set(page.tasks.map(\.id))
+        guard page.tasks.count <= 25, ids.count == page.tasks.count, Set(page.previewIds).isSubset(of: ids),
+              page.nextCursor?.isValid != false else { throw VaporClientError.invalidResponse }
+        if let next = page.nextCursor, let before, !next.precedes(before) { throw VaporClientError.invalidResponse }
+        return page
     }
 
     public func fetchProjects() async throws -> [ProjectInfo] {
@@ -380,6 +520,125 @@ public struct VaporClient: Sendable {
         return try await executeDecoded(request)
     }
 
+    // MARK: - Local ML, Forum, Content-Addressed Blobs & Per-User D1 Sync
+
+    public func mlTranscribe(_ payload: MLTranscribeRequest) async throws -> MLTranscribeResponse {
+        try await executeDecoded(buildMLTranscribeRequest(payload))
+    }
+
+    public func mlEmbed(_ payload: MLEmbedRequest) async throws -> MLEmbedResponse {
+        try await executeDecoded(buildMLEmbedRequest(payload))
+    }
+
+    public func mlDecide(_ payload: MLDecideRequest) async throws -> MLDecideResponse {
+        try await executeDecoded(buildMLDecideRequest(payload))
+    }
+
+    public func mlComplete(_ payload: MLCompleteRequest) async throws -> MLCompleteResponse {
+        try await executeDecoded(buildMLCompleteRequest(payload))
+    }
+
+    public func mlGenerateIcon(_ payload: MLIconRequest) async throws -> MLIconResponse {
+        try await executeDecoded(buildMLIconRequest(payload))
+    }
+
+    public func installedWorkspacePages(hostId: String? = nil) async throws -> [InstalledWorkspacePage] {
+        if mode.isCloudRelay && hostId?.isEmpty != false { throw VaporClientError.invalidURL }
+        let response: [InstalledWorkspacePage] = try await executeDecoded(buildRequest(method: "GET", path: "/v1/ui/pages", queryItems: hostQuery(hostId)))
+        return try InstalledWorkspacePage.checked(response)
+    }
+
+    public func workspacePage(_ page: InstalledWorkspacePage, hostId: String? = nil) async throws -> VaporViewNode {
+        let wire: JSONValue = try await executeDecoded(buildWorkspacePageRequest(page, hostId: hostId))
+        guard let node = VaporAppCoreBridge.nativeSlot(wire, task: nil) else { throw WorkspacePageError.invalid }
+        return node
+    }
+
+    public func sessionSlots(ids: [String], slots: [VaporSlotId], hostId: String?) async throws -> [String: [String: JSONValue]] {
+        if mode.isCloudRelay && hostId?.isEmpty != false { throw VaporClientError.invalidURL }
+        let data = try JSONEncoder().encode(["ids": ids, "slots": slots.map(\.rawValue)])
+        return try await executeDecoded(buildRequest(method: "POST", path: "/v1/ui/session-slots", queryItems: hostQuery(hostId), body: data))
+    }
+
+    public func registry(hostId: String?) async throws -> [RegistryPackage] {
+        let index: RegistryIndex = try await executeDecoded(buildRequest(method: "GET", path: "/v1/registry", queryItems: hostQuery(hostId)))
+        guard index.schema == 1 else { throw RegistryError.version }
+        return index.packages
+    }
+
+    public func registryBlob(_ package: RegistryPackage, hostId: String?) async throws -> Data {
+        struct Blob: Decodable { let sha256: String; let bytes: Int64; let publisher: String; let encoding: String; let data: String }
+        try package.validate()
+        if mode.isCloudRelay && hostId == nil { throw RegistryError.mismatchedPackage }
+        let response: Blob = try await executeDecoded(buildRequest(method: "GET",
+            path: "/v1/registry/blobs/" + package.sha256 + ".vpkg", queryItems: hostQuery(hostId)))
+        guard response.sha256 == package.sha256, response.bytes == package.bytes, response.publisher == package.publisher,
+              response.encoding == "base64", response.data.utf8.count <= 699_052,
+              let bytes = Data(base64Encoded: response.data), bytes.count == package.bytes else { throw RegistryError.mismatchedPackage }
+        return bytes
+    }
+
+    public func previewPackage(_ package: RegistryPackage, hostId: String?) async throws -> RegistryPreview {
+        let payload = ["id": package.id, "version": package.version, "sha256": package.sha256]
+        let preview: RegistryPreview = try await executeDecoded(buildRequest(method: "POST", path: "/v1/registry/preview",
+            queryItems: hostQuery(hostId), body: JSONEncoder().encode(payload)))
+        guard package.matches(preview) else { throw RegistryError.mismatchedPackage }
+        _ = try preview.grants()
+        return preview
+    }
+
+    public func installApprovedPackage(_ preview: RegistryPreview, hostId: String?) async throws {
+        _ = try preview.grants()
+        let payload: [String: JSONValue] = ["id": .string(preview.id), "version": .string(preview.version),
+            "sha256": .string(preview.sha256), "approval_token": .string(preview.approvalToken), "approve_permissions": true]
+        let result: RegistryPreview = try await executeDecoded(buildRequest(method: "POST", path: "/v1/registry/install",
+            queryItems: hostQuery(hostId), body: JSONEncoder().encode(payload)))
+        guard result.sha256 == preview.sha256, result.publisher == preview.publisher, result.id == preview.id,
+              result.version == preview.version else { throw RegistryError.mismatchedPackage }
+    }
+
+    public func fetchForumSnapshot(project: String? = nil, hostId: String? = nil) async throws -> ForumSnapshot {
+        try await executeDecoded(buildForumSnapshotRequest(project: project, hostId: hostId))
+    }
+
+    public func fetchForumThreads(project: String? = nil, hostId: String? = nil) async throws -> [ForumThread] {
+        try await executeDecoded(buildForumThreadsRequest(project: project, hostId: hostId))
+    }
+
+    public func createForumPost(_ payload: ForumPostRequest, hostId: String? = nil) async throws -> ForumPost {
+        try await executeDecoded(buildForumPostCreateRequest(payload, hostId: hostId))
+    }
+
+    public func answerForumQuestion(
+        questionId: String,
+        payload: ForumAnswerRequest,
+        hostId: String? = nil
+    ) async throws -> ForumQuestion {
+        try await executeDecoded(
+            buildForumAnswerQuestionRequest(questionId: questionId, payload: payload, hostId: hostId)
+        )
+    }
+
+    public func fetchBlob(sha256: String, hostId: String? = nil) async throws -> Data {
+        try await executeRaw(buildBlobFetchRequest(sha256: sha256, hostId: hostId))
+    }
+
+    public func uploadBlob(sha256: String, data: Data, mimeType: String = "image/png") async throws {
+        _ = try await executeRaw(buildBlobUploadRequest(sha256: sha256, data: data, mimeType: mimeType))
+    }
+
+    public func syncPush(_ payload: SyncPushRequest, token: String? = nil) async throws -> SyncPushResponse {
+        try await executeDecoded(buildSyncPushRequest(payload, token: token))
+    }
+
+    public func syncPull(_ payload: SyncPullRequest, token: String? = nil) async throws -> SyncPullResponse {
+        try await executeDecoded(buildSyncPullRequest(payload, token: token))
+    }
+
+    public func fetchSyncQuota(token: String? = nil) async throws -> SyncQuotaStatus {
+        try await executeDecoded(buildSyncQuotaRequest(token: token))
+    }
+
     // MARK: - Private Execution Helpers
 
     private func sendRaw(
@@ -402,15 +661,67 @@ public struct VaporClient: Sendable {
         return try JSONDecoder().decode(T.self, from: data)
     }
 
-    private func executeRaw(_ request: URLRequest) async throws -> Data {
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw VaporClientError.invalidResponse
+    private func executeRaw(_ request: URLRequest, responseLimit: Int? = nil) async throws -> Data {
+        #if canImport(VaporCoreBindings)
+        if useNativeTransport, let path = nativePath(for: request) {
+            let options = SurfaceRequestOptions(responseLimit: UInt32(responseLimit ?? 24 * 1024 * 1024),
+                timeoutMs: UInt32(min(180, max(1, request.timeoutInterval)) * 1000),
+                contentType: request.value(forHTTPHeaderField: "Content-Type"))
+            let method = request.httpMethod ?? "GET", body = request.httpBody ?? Data()
+            let result: SurfaceHttpReply
+            do {
+                if let liveConnection {
+                    result = try await liveConnection.session.requestWithOptions(method: method, path: path, body: body, options: options)
+                } else {
+                    result = try await surfaceRequestWithOptions(endpoint: mode.surfaceEndpoint(), relay: mode.isCloudRelay,
+                        bearer: mode.bearerToken, method: method, path: path, body: body, options: options)
+                }
+            } catch SurfaceError.Unavailable {
+                throw VaporClientError.transportUnavailable
+            }
+            guard (200..<300).contains(result.status) else {
+                throw Self.classifyHTTPError(statusCode: Int(result.status), data: result.body)
+            }
+            return result.body
         }
-        guard (200...299).contains(http.statusCode) else {
-            throw Self.classifyHTTPError(statusCode: http.statusCode, data: data)
+        #endif
+        guard request.url?.scheme != "vapor-unix" else { throw VaporClientError.invalidURL }
+        guard let responseLimit else {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else { throw VaporClientError.invalidResponse }
+            guard (200..<300).contains(http.statusCode) else { throw Self.classifyHTTPError(statusCode: http.statusCode, data: data) }
+            return data
         }
+        let (bytes, response) = try await session.bytes(for: request)
+        defer { bytes.task.cancel() }
+        guard let http = response as? HTTPURLResponse else { throw VaporClientError.invalidResponse }
+        let success = (200...299).contains(http.statusCode)
+        let cap = success ? responseLimit : 4096
+        if success && response.expectedContentLength > cap { throw VaporClientError.invalidResponse }
+        var data = Data()
+        for try await byte in bytes {
+            if data.count == cap {
+                if success { throw VaporClientError.invalidResponse }
+                break
+            }
+            data.append(byte)
+        }
+        guard success else { throw Self.classifyHTTPError(statusCode: http.statusCode, data: data) }
         return data
+    }
+
+    /// Only a daemon request built against this mode may acquire its bearer or Unix socket.
+    /// Cloud account, billing, and replica identity requests retain their own explicit credentials.
+    func nativePath(for request: URLRequest) -> String? {
+        guard let url = request.url, let target = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let baseURL = buildURL(path: "/"), let base = URLComponents(url: baseURL, resolvingAgainstBaseURL: false),
+              target.scheme == base.scheme, target.host == base.host, target.port == base.port,
+              target.user == nil, target.password == nil, target.fragment == nil,
+              request.value(forHTTPHeaderField: "Authorization") == mode.bearerToken.map({ "Bearer " + $0 }),
+              target.percentEncodedPath.hasPrefix(base.percentEncodedPath) else { return nil }
+        let path = "/" + target.percentEncodedPath.dropFirst(base.percentEncodedPath.count)
+        guard path.hasPrefix("/v1/"), !path.hasPrefix("/v1/sync/") else { return nil }
+        return path + (target.percentEncodedQuery.map { "?" + $0 } ?? "")
     }
 
     private func executeDecoded<T: Decodable>(_ request: URLRequest) async throws -> T {
@@ -419,12 +730,3 @@ public struct VaporClient: Sendable {
     }
     #endif
 }
-
-#if os(macOS) || os(iOS)
-private final class PongFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value = false
-    func set() { lock.withLock { value = true } }
-    var isSet: Bool { lock.withLock { value } }
-}
-#endif

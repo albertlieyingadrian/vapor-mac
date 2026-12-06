@@ -9,6 +9,7 @@ struct MainSidebarView: View {
     @Bindable var store: PoolStore
     @Bindable var model: MainWindowModel
     let overlayCoordinator: VaporOverlayCoordinator
+    var isCompact: Bool = false
 
     @State private var scrollController = VaporScrollController()
     @FocusState private var filterFocused: Bool
@@ -27,10 +28,12 @@ struct MainSidebarView: View {
                 offlineNote
             }
 
-            footer
+            if !isCompact {
+                footer
+            }
         }
         .frame(maxHeight: .infinity, alignment: .top)
-        .background(VaporTheme.footerBg)
+        .background(isCompact ? VaporTheme.panelBg : VaporTheme.footerBg)
     }
 
     // MARK: - Title strip (shares the title bar with the window buttons)
@@ -226,8 +229,9 @@ struct MainSidebarView: View {
                     store: store,
                     model: model,
                     overlayCoordinator: overlayCoordinator,
-                    isSelected: model.pane == .sessions && model.selection == task.id,
-                    showHostBadge: showHostBadges
+                    isSelected: !isCompact && model.pane == .sessions && model.selection == task.hostIdentity,
+                    showHostBadge: showHostBadges,
+                    isCompact: isCompact
                 )
             }
         }
@@ -280,6 +284,34 @@ struct MainSidebarView: View {
                 Spacer(minLength: 4)
 
                 Button {
+                    if model.pane == .forum {
+                        model.pane = .sessions
+                    } else {
+                        model.showForum()
+                    }
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        VaporGlyphIcon(glyph: .forum, size: 14)
+                            .foregroundStyle(model.pane == .forum ? VaporTheme.ink : VaporTheme.inkMuted)
+                        if !store.forumSnapshot.unansweredOwnerQuestions.isEmpty {
+                            Circle()
+                                .fill(VaporTheme.warn)
+                                .frame(width: 5.5, height: 5.5)
+                                .offset(x: 3, y: -2)
+                        }
+                    }
+                }
+                .buttonStyle(VaporToolButtonStyle())
+                .help("Forum (⌘3)")
+                .accessibilityLabel("Forum")
+                .accessibilityIdentifier("vapor.main.forum")
+
+                Button { model.showsSessionHistory = true } label: {
+                    VaporGlyphIcon(glyph: .history, size: 14).frame(width: 26, height: 26)
+                }.buttonStyle(VaporToolButtonStyle()).help("Session history").accessibilityLabel("Session history")
+
+
+                Button {
                     Task { await store.openVaporBrowser() }
                 } label: {
                     VaporGlyphIcon(glyph: .globe, size: 14)
@@ -318,17 +350,6 @@ struct MainSidebarView: View {
     }
 }
 
-/// The selected row's frame inside the session list, so the list can keep it in view.
-private struct SelectedSessionFrameKey: PreferenceKey {
-    static let defaultValue: CGRect = .zero
-    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
-        let next = nextValue()
-        if next != .zero {
-            value = next
-        }
-    }
-}
-
 // MARK: - Row
 
 /// One session in the sidebar: a state mark and name, then where it runs and what it last
@@ -340,12 +361,19 @@ private struct MainSessionRow: View {
     let overlayCoordinator: VaporOverlayCoordinator
     let isSelected: Bool
     let showHostBadge: Bool
+    var isCompact: Bool = false
     @State private var isHovering = false
+
+    @Environment(\.vaporSessionSlotProjection) private var slots
+
+    private func handleSlotAction(_ id: String) {
+        SessionActions.handleSlotAction(id, task: task, store: store)
+    }
 
     private var mark: TaskMark { TaskPresentation.mark(for: task) }
 
     private var showsQuickOpen: Bool {
-        isHovering && SessionActions.canOpenInRex(task)
+        !isCompact && isHovering && SessionActions.canOpenInRex(task)
     }
 
     var body: some View {
@@ -362,22 +390,29 @@ private struct MainSessionRow: View {
             .filter { !$0.isEmpty }
             .joined(separator: " · ")
         let since = (task.needsYou ? task.attention?.sinceSecs : nil) ?? task.updatedAtSecs
+        let slotNum = ProviderPaletteSlot.slot(for: task.provider).rawValue
 
         Button {
-            model.select(task.id)
+            model.select(task.hostIdentity, store: store, pushCompactDetail: isCompact)
         } label: {
             HStack(alignment: .top, spacing: 8) {
-                SessionMarkView(mark: mark)
-                    .frame(width: 14, height: 15, alignment: .center)
+                VaporSessionSlot(.sessionRowLeadingVisual, task: task, providerSlot: slotNum) {
+                    SessionMarkView(mark: mark)
+                        .frame(width: 14, height: 15, alignment: .center)
+                }
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(TaskPresentation.title(task))
-                            .font(VaporFont.regular(12))
-                            .foregroundStyle(VaporTheme.ink)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        VaporSessionSlot(.sessionRowTitle, task: task) {
+                            Text(TaskPresentation.title(task))
+                                .font(VaporFont.regular(12))
+                                .foregroundStyle(VaporTheme.ink)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        VaporSessionSlot(.sessionRowBadges, task: task)
+                        VaporSessionSlot(.sessionRowTrailingActions, task: task, onAction: handleSlotAction)
 
                         Text(VaporTheme.relativeTime(since: since, nowSecs: store.nowSecs))
                             .font(VaporFont.regular(10.5))
@@ -392,11 +427,13 @@ private struct MainSessionRow: View {
                             size: 10,
                             tint: VaporTheme.providerColor(task.provider)
                         )
-                        Text(meta)
-                            .font(VaporFont.regular(10.5))
-                            .foregroundStyle(mark == .needsYou ? VaporTheme.ink.opacity(0.86) : VaporTheme.inkMuted)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
+                        VaporSessionSlot(.sessionRowMeta, task: task) {
+                            Text(meta)
+                                .font(VaporFont.regular(10.5))
+                                .foregroundStyle(mark == .needsYou ? VaporTheme.ink.opacity(0.86) : VaporTheme.inkMuted)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
                     }
                 }
             }
@@ -449,8 +486,10 @@ private struct MainSessionRow: View {
         .accessibilityIdentifier("vapor.main.session.\(task.id)")
         .accessibilityLabel("\(TaskPresentation.title(task)), \(SessionMarkView.spokenState(mark)), \(meta)")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .vaporContextMenu(id: "main.session.\(task.id)", coordinator: overlayCoordinator) {
-            SessionActions.menuItems(task: task, store: store, model: model)
+        .vaporContextMenu(id: "main.session.\(task.hostIdentity)", coordinator: overlayCoordinator) {
+            VaporSessionMenu.items(node: slots.node(.sessionRowContextMenu, task: task),
+                                   defaults: SessionActions.menuItems(task: task, store: store, model: model),
+                                   onAction: handleSlotAction)
         }
     }
 
@@ -508,6 +547,16 @@ struct SessionMarkView: View {
 /// keyboard all offer the same things.
 @MainActor
 enum SessionActions {
+    static func handleSlotAction(_ id: String, task: TaskRecord, store: PoolStore) {
+        switch id {
+        case "session.open": store.openMainWindow(selecting: task.hostIdentity)
+        case "session.copy_prompt" where !task.prompt.isEmpty:
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(task.prompt, forType: .string)
+        default: break
+        }
+    }
+
     /// A session started outside Rex has no pane the daemon can bring forward.
     static func canOpenInRex(_ task: TaskRecord) -> Bool {
         !task.rexSession.isEmpty || !(task.rexBlock ?? "").isEmpty

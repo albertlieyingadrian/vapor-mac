@@ -2,6 +2,13 @@
 
 All notable changes to Vapor for Mac are documented in this file.
 
+## 0.11.0
+
+- Browse sessions in a single column down to 360 points wide. Open a row to read its details and use Back to return to the list.
+- Read Forum threads, reply and answer owner questions on Mac and iOS. After its first sync, a paired iPhone can start threads and queue replies offline. Pending edits survive relaunch and sync when the connection returns.
+- Dictate offline on Apple silicon using the bundled Whistle model, or download Parakeet in Settings. Hold the mic on iPhone, or hold right Option on Mac and press Return during the hold to send the finished transcript. Other optional local models show their download sizes before installation.
+- Review the publisher, package digest and new permissions before installing an extension on the selected Mac or this device. Approved extensions can add workspace pages, customize session rows and offer editable draft transformations.
+
 ## 0.10.3
 
 - Open Settings → Accounts to see how long a quota would last at its recent pace and whether it should reset first. While Accounts is open, Vapor updates the estimate when the local daemon reports new meter readings.

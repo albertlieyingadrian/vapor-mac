@@ -82,7 +82,7 @@
       ],
       "sources": [
         "Sources/VaporApp/PoolView.swift",
-        "Sources/VaporApp/VaporCustomMenu.swift",
+        "Sources/VaporUI/VaporCustomMenu.swift",
         "Sources/VaporMacCore/ProjectCatalog.swift",
         "Sources/VaporApp/SnapshotRenderer.swift"
       ]
@@ -356,8 +356,38 @@
         },
         {
           "action": "Shrink the window to its minimum size.",
-          "expect": "Nothing is clipped: the name truncates, Open in Rex stays, and the key hints drop from the end instead of widening the window.",
+          "expect": "At 360 pt the sessions list fills the window. The bottom bar offers Sessions, Pool, Forum and Settings.",
           "image": "39-main-narrow.png"
+        },
+        {
+          "action": "Select the session in the narrow window.",
+          "expect": "Its prompt and status fill the column, with a back button returning to the sessions list.",
+          "image": "44-main-narrow-detail.png"
+        },
+        {
+          "action": "Open the selected session at the 390 × 780 compact reference size.",
+          "expect": "The session prompt, attention state and Back to sessions action remain readable in one column.",
+          "image": "47-main-compact-session.png"
+        },
+        {
+          "action": "Open Forum and search for a thread that is absent.",
+          "expect": "The empty state names the query and the clear button restores the thread list.",
+          "image": "45-main-forum-recovery.png"
+        },
+        {
+          "action": "Review an update to an installed extension on this device before approving its added image generation access.",
+          "expect": "The exact publisher and package digest are visible. Image generation is marked New, existing session-row access is listed separately, and Cancel remains available.",
+          "image": "46-device-extension-approval.png"
+        },
+        {
+          "action": "Open Session history to recover a build outside the live list.",
+          "expect": "The previous build appears as a selectable row with a search field and a return to the live sessions.",
+          "image": "48-older-session-history.png"
+        },
+        {
+          "action": "Open Session history while the selected host is offline.",
+          "expect": "The request error is visible, Retry stays available, and Back to sessions still returns to the live browser.",
+          "image": "49-session-history-retry.png"
         },
         {
           "action": "Draw the real window with its title bar.",
@@ -397,6 +427,31 @@
           "image": "02-ios-multi-host-tasks.png"
         },
         {
+          "action": "Open the Mac Studio session from a notification.",
+          "expect": "Its prompt, selected Mac, Rex session, and Back to sessions action fit the compact detail page.",
+          "image": "07-ios-session-detail.png"
+        },
+        {
+          "action": "Open New Task on the selected Mac with an empty prompt and a fresh speech cache.",
+          "expect": "Hold to dictate is available before downloading a model. The microphone stays idle, the selected Mac is visible, and Dispatch stays disabled until a prompt is entered.",
+          "image": "08-ios-voice-composer.png"
+        },
+        {
+          "action": "Focus the empty prompt on an iPhone.",
+          "expect": "The live keyboard accessory offers Esc, vertical caret movement, Voice and Dispatch. Dispatch remains disabled until text is entered.",
+          "image": "09-ios-composer-keyboard.png"
+        },
+        {
+          "action": "Save a new Forum thread while the paired iPhone is offline.",
+          "expect": "The new thread is visible, and the pending change indicator says the edit was saved on this device.",
+          "image": "10-ios-offline-forum-edit.png"
+        },
+        {
+          "action": "Terminate the app, reopen it offline and open the saved thread.",
+          "expect": "The original post opens from local SQLite with both changes still queued. The network remains idle.",
+          "image": "11-ios-offline-forum-reopened.png"
+        },
+        {
           "action": "Open Pool for Mac Studio when both hosts share a profile name.",
           "expect": "Only the selected host account and its quota windows appear.",
           "image": "03-ios-selected-host-pool.png"
@@ -428,7 +483,10 @@
         "Sources/VaporIOS/OnboardingSignInView.swift",
         "Sources/VaporIOS/IOSTasksView.swift",
         "Sources/VaporIOS/IOSPoolView.swift",
-        "scripts/replay-ios.sh"
+        "scripts/replay-ios.sh",
+        "Sources/VaporIOS/IOSPromptEditor.swift",
+        "Sources/VaporIOS/IOSForumPage.swift",
+        "Sources/VaporMacCore/PairedOfflineWorkspace.swift"
       ]
     }
   }

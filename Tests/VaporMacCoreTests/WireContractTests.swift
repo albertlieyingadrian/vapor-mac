@@ -3,16 +3,46 @@ import XCTest
 @testable import VaporMacCore
 
 final class WireContractTests: XCTestCase {
+    func testIconTileWithoutDownloadedBytesKeepsItsGlyphAccentAndComposedChild() throws {
+        let wire = try JSONDecoder().decode(JSONValue.self, from: Data(#"""
+        {"kind":"icon_tile","fallback_glyph":"◇","accent_hex":"#987654","size_pt":18,
+         "child":{"kind":"stack","axis":"horizontal","gap_pt":2,"children":[{"kind":"badge_pill","label":"owner"},{"kind":"default_slot"}]}}
+        """#.utf8))
+        let node = try XCTUnwrap(VaporAppCoreBridge.nativeSlot(wire, task: nil))
+        XCTAssertEqual(node, .iconTile(
+            sha256: "", sizePt: 18, fallbackGlyph: "◇", accentHex: "#987654",
+            child: .stack(axis: .horizontal, spacingPt: 2, children: [.badgePill(text: "owner"), .defaultSlot])
+        ))
+        XCTAssertTrue(node.containsDefaultSlot)
+    }
+
     private let decoder = JSONDecoder()
     private let encoder = JSONEncoder()
 
     func testVaporMacVersionConstants() {
-        XCTAssertEqual(VaporMacVersion.current, "0.10.4")
-        XCTAssertEqual(VaporMacVersion.buildNumber, "26")
+        XCTAssertEqual(VaporMacVersion.current, "0.11.0")
+        XCTAssertEqual(VaporMacVersion.buildNumber, "27")
         XCTAssertEqual(
             VaporMacVersion.sparklePublicKey,
             "q3Sn8WkrC5wZWxnaTYiCt/EMw2ioJXjHJ+vm21jgf2Q="
         )
+    }
+
+    func testSlotWireBudgetsApplyToTheWholeTree() throws {
+        let badge: JSONValue = .object(["kind": .string("badge_pill"), "label": .string("A")])
+        func stack(_ children: [JSONValue]) -> JSONValue { .object(["kind": .string("stack"), "axis": .string("horizontal"), "children": .array(children)]) }
+        XCTAssertNotNil(VaporAppCoreBridge.nativeSlot(stack([badge]), task: nil))
+        var nested = badge
+        for _ in 0..<24 { nested = stack([nested]) }
+        XCTAssertNil(VaporAppCoreBridge.nativeSlot(nested, task: nil))
+        XCTAssertNil(VaporAppCoreBridge.nativeSlot(stack(Array(repeating: badge, count: 256)), task: nil))
+        let cmd: JSONValue = .object(["op": .string("clear"), "color_hex": .string("#ffffff")])
+        func canvas(_ count: Int) -> JSONValue {
+            .object(["kind": .string("canvas2_d"), "commands": .array(Array(repeating: cmd, count: count))])
+        }
+        XCTAssertNil(VaporAppCoreBridge.nativeSlot(stack([canvas(1024), canvas(1025)]), task: nil))
+        XCTAssertNil(VaporAppCoreBridge.nativeSlot(.object(["kind": .string("canvas2_d"), "width": .double(.infinity)]), task: nil))
+        XCTAssertNil(VaporAppCoreBridge.nativeSlot(.object(["kind": .string("badge_pill"), "label": .string(String(repeating: "a", count: 16385))]), task: nil))
     }
 
     func testSixSlotProviderPaletteSeparation() {

@@ -567,7 +567,7 @@ enum SnapshotRenderer {
 
     private typealias WindowSpec = (filename: String, size: CGSize, makeView: () -> AnyView)
 
-    private static func makeMainWindow(
+    static func makeMainWindow(
         store: PoolStore,
         configure: (MainWindowModel, VaporOverlayCoordinator) -> Void = { _, _ in }
     ) -> AnyView {
@@ -709,6 +709,52 @@ enum SnapshotRenderer {
             ("39-main-narrow.png", MainWindowMetrics.minimumSize, {
                 makeMainWindow(store: store(mainWindowTasks(nowSecs: baseNow)))
             }),
+            ("44-main-narrow-detail.png", MainWindowMetrics.minimumSize, {
+                let s = store(mainWindowTasks(nowSecs: baseNow))
+                return makeMainWindow(store: s) { model, _ in
+                    model.select("task-long", store: s, pushCompactDetail: true)
+                }
+            }),
+            ("47-main-compact-session.png", MainWindowMetrics.compactPreviewSize, {
+                let s = store(mainWindowTasks(nowSecs: baseNow))
+                return makeMainWindow(store: s) { model, _ in
+                    model.select("task-long", store: s, pushCompactDetail: true)
+                }
+            }),
+            ("45-main-forum-recovery.png", MainWindowMetrics.minimumSize, {
+                let s = store(mainWindowTasks(nowSecs: baseNow))
+                return makeMainWindow(store: s) { model, _ in
+                    model.showForum()
+                    s.forumFilter = "archived migration"
+                }
+            }),
+            ("48-older-session-history.png", MainWindowMetrics.compactPreviewSize, {
+                let historic = TaskRecord(id: "archived-build", prompt: "Recover the previous build and check its packaging log.",
+                    title: "Recover a previous build", provider: .codex, cwd: "/work/vapor", project: "vapor",
+                    rexSession: "vapor", state: .exited, headline: "Finished", createdAtSecs: baseNow - 9000, updatedAtSecs: baseNow - 8000)
+                let page = SessionHistoryPage(tasks: [SessionHistoryRow(historic)])
+                return AnyView(VaporSessionHistoryView(hosts: [], hostID: nil, requiresHost: false, load: { _, _, _ in page }, close: {})
+                    .preferredColorScheme(.dark))
+            }),
+            ("49-session-history-retry.png", MainWindowMetrics.compactPreviewSize, {
+                AnyView(VaporSessionHistoryView(hosts: [], hostID: nil, requiresHost: false, load: { _, _, _ in throw VaporClientError.transportUnavailable }, close: {})
+                    .preferredColorScheme(.dark))
+            }),
+            ("46-device-extension-approval.png", MainWindowMetrics.minimumSize, {
+                let permissions: [String: Any] = ["storage": false, "facets_read": [], "facets_write": [],
+                    "ml": ["image.icon"], "network": [], "ui_slots": ["session.row.leading_visual"]]
+                let added: [String: Any] = ["added_storage": false, "added_facets_read": [], "added_facets_write": [],
+                    "added_ml": ["image.icon"], "added_network": [], "added_ui_slots": []]
+                let draft: [String: Any] = ["id": "sample/session-art", "version": "1.1.0", "publisher": String(repeating: "a3", count: 32),
+                    "sha256": String(repeating: "d7", count: 32), "approval_token": "fixture-only",
+                    "requested_permissions": permissions, "added_permissions": added]
+                guard let data = try? JSONSerialization.data(withJSONObject: draft),
+                      let preview = try? JSONDecoder().decode(RegistryPreview.self, from: data),
+                      let grants = try? preview.grants() else { preconditionFailure("Invalid signed package visual fixture") }
+                return AnyView(RegistryApprovalCard(preview: preview, grants: grants, destination: "this device", onApprove: {}, onCancel: {})
+                    .padding(16).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .background(VaporTheme.panelBg).preferredColorScheme(.dark))
+            }),
             ("40-main-session-menu.png", size, {
                 let s = store(mainWindowTasks(nowSecs: baseNow))
                 return makeMainWindow(store: s) { model, coordinator in
@@ -848,7 +894,7 @@ enum SnapshotRenderer {
         return store
     }
 
-    private static func makeStore(
+    static func makeStore(
         nowSecs: UInt64,
         page: PopoverPage,
         tab: MainTab,

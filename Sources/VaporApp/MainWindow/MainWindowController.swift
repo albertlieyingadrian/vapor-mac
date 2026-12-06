@@ -78,12 +78,16 @@ final class MainWindowController: NSObject, NSWindowDelegate {
 
         if let taskId {
             model.filter = ""
-            model.select(taskId, store: store, reveal: true)
+            model.select(taskId, store: store, reveal: true, pushCompactDetail: true)
         } else if let pane {
             switch pane {
             case .newSession: model.showNewSession(store: store)
+            case .pool: model.showPool()
+            case .forum: model.showForum()
             case .settings: model.showSettings()
-            case .sessions: model.pane = .sessions
+            case .sessions:
+                model.compactShowsDetail = false
+                model.pane = .sessions
             }
         }
 
@@ -328,6 +332,10 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         if textView?.hasMarkedText() == true {
             return event
         }
+        if model.showsSessionHistory {
+            if event.keyCode == MainWindowKeys.escapeKey && textView?.isEditable != true { model.showsSessionHistory = false; return nil }
+            return event
+        }
         if overlayCoordinator.handleKeyDown(event) {
             return nil
         }
@@ -359,6 +367,8 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             // With no sessions the sessions pane shows the composer.
             return store.state.filteredTasks.isEmpty ? .newSession : .sessions
         case .newSession: return .newSession
+        case .pool: return .pool
+        case .forum: return .forum
         case .settings: return .settings
         }
     }
@@ -373,7 +383,19 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             model.showSettings()
         case .showSessions:
             model.cancelRename()
+            model.compactShowsDetail = false
             model.pane = .sessions
+        case .showForum:
+            model.showForum()
+        case .showPool:
+            model.showPool()
+        case .showExtensions:
+            model.showSettings(.extensions)
+        case .openSessionMenu:
+            if let task = model.selectedTask(store) {
+                model.compactShowsDetail = false
+                overlayCoordinator.keyboardContextMenuID = "main.session.\(task.hostIdentity)"
+            }
         case .openBrowser:
             Task { await store.openVaporBrowser() }
         case .moveSelection(let delta):

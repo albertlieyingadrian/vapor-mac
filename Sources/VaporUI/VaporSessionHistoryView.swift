@@ -1,0 +1,143 @@
+import SwiftUI
+import VaporMacCore
+
+public struct VaporSessionHistoryView: View {
+    public typealias Loader = @Sendable (String?, String, SessionHistoryCursor?) async throws -> SessionHistoryPage
+    private let hosts: [HostSummary]
+    private let requiresHost: Bool
+    private let load: Loader
+    private let close: () -> Void
+    @State private var browser: SessionHistoryBrowser
+    @State private var menus = VaporOverlayCoordinator()
+
+    public init(hosts: [HostSummary], hostID: String?, requiresHost: Bool, load: @escaping Loader, close: @escaping () -> Void) {
+        self.hosts = hosts
+        self.requiresHost = requiresHost
+        self.load = load
+        self.close = close
+        _browser = State(initialValue: SessionHistoryBrowser(hostID: hostID ?? (hosts.count == 1 ? hosts.first?.hostId : nil)))
+    }
+
+    public init(client: VaporClient, hosts: [HostSummary], hostID: String?, close: @escaping () -> Void) {
+        self.init(hosts: hosts, hostID: hostID, requiresHost: client.mode.isCloudRelay, load: { hostID, query, before in
+            do {
+                return try await client.fetchSessionHistory(hostId: hostID, query: query, before: before)
+            } catch {
+                #if os(iOS)
+                let temporary: Bool
+                switch error {
+                case VaporClientError.transportUnavailable: temporary = true
+                case VaporClientError.httpError(let status, _) where status == 503 || status == 504: temporary = true
+                default: temporary = false
+                }
+                guard temporary, let hostID, hosts.contains(where: { $0.hostId == hostID }) else { throw error }
+                let replica = try PairedOfflineWorkspace.open(for: client.mode)
+                return try await replica.history(host: hostID, query: query, cursor: before, limit: 25).markedDeviceCopy()
+                #else
+                throw error
+                #endif
+            }
+        }, close: close)
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Button(browser.displayed == nil ? "Back to sessions" : "Back to results") {
+                    if browser.displayed == nil { close() } else { browser.displayed = nil }
+                }.buttonStyle(VaporActionButtonStyle(variant: .secondary))
+                Spacer()
+                Text("Session history").font(VaporFont.bold(15))
+            }
+            if let displayed = browser.displayed {
+                VaporSmoothScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(displayed.title).font(VaporFont.bold(16))
+                        if let state = displayed.state { Text(state.displayLabel).font(VaporFont.regular(12)).foregroundStyle(VaporTheme.inkMuted) }
+                        if browser.page?.previewIds.contains(displayed.id) == true { Text("Large record · abbreviated preview").font(VaporFont.regular(11)) }
+                        Text(displayed.prompt).font(VaporFont.regular(14)).textSelection(.enabled)
+                        if let headline = displayed.headline, !headline.isEmpty { Text(headline).font(VaporFont.regular(12)) }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } else {
+                if requiresHost && hosts.count > 1 {
+                    VaporMenuTrigger(id: "history-host", coordinator: menus, items: {
+                        hosts.map { host in
+                            VaporMenuItem(id: host.hostId, title: host.name, detail: host.online ? nil : "Offline",
+                                          isSelected: host.hostId == browser.hostID) { browser.selectHost(host.hostId) }
+                        }
+                    }) { _, _ in
+                        HStack {
+                            Text(hosts.first { $0.hostId == browser.hostID }?.name ?? "Choose a Mac")
+                                .lineLimit(1)
+                            VaporGlyphIcon(glyph: .chevronDown, size: 12)
+                        }
+                        .padding(8).background(VaporTheme.fieldBg, in: RoundedRectangle(cornerRadius: 5))
+                    }
+                }
+                HStack {
+                    TextField("Search session history", text: $browser.query).textFieldStyle(.plain).onSubmit { browser.search() }
+                    Button("Search") { browser.search() }.buttonStyle(VaporActionButtonStyle(variant: .secondary))
+                        .help("Search this host. Large records match their stored excerpts.")
+                        .disabled(browser.query.utf8.count > 256)
+                }.padding(8).background(VaporTheme.fieldBg, in: RoundedRectangle(cornerRadius: 5))
+                if requiresHost && browser.hostID == nil {
+                    Text("Choose a Mac to browse its session history.")
+                } else if let error = browser.error {
+                    Text(error).foregroundStyle(VaporTheme.warn)
+                    Button("Retry") { browser.reload() }.buttonStyle(VaporActionButtonStyle(variant: .secondary))
+                } else if let page = browser.page {
+                    if page.fromDevice {
+                        Text("Showing history saved on this iPhone.").font(VaporFont.regular(11)).foregroundStyle(VaporTheme.inkMuted)
+                    }
+                    if page.tasks.isEmpty {
+                        Text(page.nextCursor == nil ? "No sessions matched." : "No matches on this page. Continue to search older sessions.")
+                    }
+                    VaporSmoothScrollView {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(page.tasks, id: \.id) { row in
+                                Button { browser.displayed = row } label: {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(row.title.isEmpty ? row.prompt : row.title).lineLimit(2).font(VaporFont.bold(13))
+                                        Text([row.project, row.state?.displayLabel].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")).lineLimit(1).font(VaporFont.regular(11)).foregroundStyle(VaporTheme.inkMuted)
+                                    }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 6).contentShape(Rectangle())
+                                }.buttonStyle(.plain)
+                                VaporHairline(subtle: true)
+                            }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    HStack {
+                        if !browser.cursors.isEmpty { Button("Previous page") { browser.cursors.removeLast(); browser.reload() }.buttonStyle(VaporActionButtonStyle(variant: .secondary)) }
+                        Spacer()
+                        if let next = page.nextCursor { Button("Older sessions") { browser.cursors.append(next); browser.reload() }.buttonStyle(VaporActionButtonStyle(variant: .secondary)) }
+                    }
+                } else { ProgressView("Loading sessions…") }
+            }
+            Spacer(minLength: 0)
+        }
+        .font(VaporFont.regular(13)).foregroundStyle(VaporTheme.ink)
+        .padding(14).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).background(VaporTheme.panelBg)
+        .overlay { VaporMenuOverlayHost(coordinator: menus) }
+        .coordinateSpace(name: "vaporPanel")
+        .task(id: browser.revision) {
+            let revision = browser.revision
+            guard !requiresHost || browser.hostID != nil else { return }
+            do {
+                var before = browser.cursors.last
+                let hostID = browser.hostID
+                let query = browser.submitted
+                // Sparse searches may cross empty, bounded server scan windows. Keep one gesture bounded locally too.
+                for attempt in 0..<4 {
+                    let result = try await load(hostID, query, before)
+                    try Task.checkCancellation()
+                    guard attempt < 3, result.tasks.isEmpty, let next = result.nextCursor else { browser.complete(.success(result), revision: revision); break }
+                    before = next
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                browser.complete(.failure(error), revision: revision)
+            }
+        }
+    }
+
+}

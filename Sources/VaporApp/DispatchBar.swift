@@ -50,7 +50,16 @@ struct DispatchBar: View {
                         focusRequest: store.promptFocusRequest,
                         onFocusChange: { isPromptFocused = $0 },
                         onSubmit: { submitDispatch() },
-                        onNotice: { store.showNotice(VaporNotice(tone: .warning, message: $0)) }
+                        onNotice: { store.showNotice(VaporNotice(tone: .warning, message: $0)) },
+                        dictationPreview: store.dictationPreviewText,
+                        waveform: store.dictationLevels,
+                        isDictating: store.isDictating,
+                        onDictationHoldChange: { event in
+                            switch event {
+                            case .began: store.beginHoldToSpeak()
+                            case .ended(let submit): Task { await store.endHoldToSpeak(submit: submit) }
+                            }
+                        }
                     )
                 }
                 .padding(.horizontal, 9)
@@ -182,6 +191,22 @@ struct DispatchBar: View {
                     Spacer(minLength: 4)
 
                     HStack(spacing: 2) {
+                        Button {
+                            if store.isDictating {
+                                Task { await store.endHoldToSpeak() }
+                            } else {
+                                store.beginHoldToSpeak()
+                            }
+                        } label: {
+                            VaporGlyphIcon(glyph: .mic, size: 13.5)
+                                .foregroundStyle(store.isDictating ? VaporTheme.accent : VaporTheme.inkMuted)
+                        }
+                        .buttonStyle(VaporToolButtonStyle())
+                        .disabled(!isConnected)
+                        .help("Hold Right ⌥ or click to dictate with Parakeet ANE")
+                        .accessibilityLabel(store.isDictating ? "Stop dictation" : "Dictate prompt")
+                        .accessibilityIdentifier("vapor.dispatch.dictate")
+
                         Button {
                             chooseAttachments()
                         } label: {

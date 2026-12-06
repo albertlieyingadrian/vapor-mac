@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(VaporCoreBindings)
+import VaporCoreBindings
+#endif
 
 /// One row of the project picker.
 public struct ProjectChoice: Identifiable, Equatable, Hashable, Sendable {
@@ -59,28 +62,7 @@ public enum ProjectCatalog {
         query: String = "",
         homeDirectory: String? = nil
     ) -> [ProjectChoice] {
-        var worktreeCounts: [String: Int] = [:]
-        for project in projects {
-            if let parent = project.worktreeOf {
-                worktreeCounts[parent.lowercased(), default: 0] += 1
-            }
-        }
-
-        var seen = Set<String>()
-        var all: [ProjectChoice] = []
-        for project in projects {
-            let key = project.name.lowercased()
-            guard !key.isEmpty, seen.insert(key).inserted else { continue }
-            all.append(
-                ProjectChoice(
-                    name: project.name,
-                    location: abbreviatePath(project.path, homeDirectory: homeDirectory),
-                    isActiveInRex: project.activeRexSession,
-                    worktreeOf: project.worktreeOf,
-                    worktreeCount: project.worktreeOf == nil ? worktreeCounts[key, default: 0] : 0
-                )
-            )
-        }
+        let all = projectRows(projects, homeDirectory: homeDirectory)
 
         var recentRank: [String: Int] = [:]
         for (index, name) in recentProjectNames.enumerated() {
@@ -120,12 +102,14 @@ public enum ProjectCatalog {
                 .sorted(by: baseOrder)
         }
 
+        let candidates = Array(Set(all.flatMap { [$0.name, $0.worktreeOf].compactMap { $0 } }))
+        let scores = fuzzyScores(query: trimmedQuery, candidates: candidates)
         return all
             .compactMap { choice -> (ProjectChoice, Int)? in
-                let nameScore = fuzzyScore(query: trimmedQuery, candidate: choice.name)
+                let nameScore = scores[choice.name]
                 // A match on the repository name also finds its worktrees, ranked below it.
                 let parentScore = choice.worktreeOf
-                    .flatMap { fuzzyScore(query: trimmedQuery, candidate: $0) }
+                    .flatMap { scores[$0] }
                     .map { $0 / 2 }
                 guard let score = [nameScore, parentScore].compactMap({ $0 }).max() else {
                     return nil
@@ -141,6 +125,49 @@ public enum ProjectCatalog {
             .map(\.0)
     }
 
+    private static func projectRows(_ projects: [ProjectInfo], homeDirectory: String?) -> [ProjectChoice] {
+        let counts: [String: Int]
+        #if canImport(VaporCoreBindings)
+        if let groups = try? foldedProjects(projects) {
+            counts = Dictionary(groups.map { ($0.primary.id, $0.worktrees.count) }, uniquingKeysWith: max)
+        } else {
+            counts = compatibleWorktreeCounts(projects)
+        }
+        #else
+        counts = compatibleWorktreeCounts(projects)
+        #endif
+        // Rust may generate a display-only header for orphan worktrees. Dispatch targets must
+        // always retain the names in the host's catalog, along with their original tie order.
+        let items = projects.map { ($0, $0.worktreeOf == nil ? counts[$0.id, default: 0] : 0) }
+        var seen = Set<String>()
+        return items.compactMap { project, count in
+            let key = project.name.lowercased()
+            guard !key.isEmpty, seen.insert(key).inserted else { return nil }
+            return ProjectChoice(name: project.name, location: abbreviatePath(project.path, homeDirectory: homeDirectory),
+                                 isActiveInRex: project.activeRexSession, worktreeOf: project.worktreeOf, worktreeCount: count)
+        }
+    }
+
+    private static func compatibleWorktreeCounts(_ projects: [ProjectInfo]) -> [String: Int] {
+        var byHostAndName: [String?: [String: Int]] = [:]
+        for project in projects {
+            if let parent = project.worktreeOf { byHostAndName[project.hostId, default: [:]][parent.lowercased(), default: 0] += 1 }
+        }
+        return Dictionary(projects.map { ($0.id, byHostAndName[$0.hostId]?[$0.name.lowercased()] ?? 0) }, uniquingKeysWith: max)
+    }
+
+    #if canImport(VaporCoreBindings)
+    struct FoldedProjects: Decodable {
+        let primary: ProjectInfo
+        let worktrees: [ProjectInfo]
+    }
+    static func foldedProjects(_ projects: [ProjectInfo]) throws -> [FoldedProjects] {
+        let input = String(decoding: try JSONEncoder().encode(projects), as: UTF8.self)
+        let json = try foldProjectsJson(projectsJson: input)
+        return try JSONDecoder().decode([FoldedProjects].self, from: Data(json.utf8))
+    }
+    #endif
+
     /// Project names of the most recent tasks, newest first, without repeats.
     public static func recentProjectNames(tasks: [TaskRecord], limit: Int = 5) -> [String] {
         var seen = Set<String>()
@@ -154,6 +181,21 @@ public enum ProjectCatalog {
             }
         }
         return names
+    }
+
+    private static func fuzzyScores(query: String, candidates: [String]) -> [String: Int] {
+        #if canImport(VaporCoreBindings)
+        if let input = try? JSONEncoder().encode(candidates),
+           let raw = try? projectFuzzyScoresJson(query: query, candidatesJson: String(decoding: input, as: UTF8.self)),
+           let scores = try? JSONDecoder().decode([Int?].self, from: Data(raw.utf8)), scores.count == candidates.count {
+            return Dictionary(uniqueKeysWithValues: zip(candidates, scores).compactMap { candidate, score in
+                score.map { (candidate, $0) }
+            })
+        }
+        #endif
+        return Dictionary(uniqueKeysWithValues: candidates.compactMap { name in
+            fuzzyScore(query: query, candidate: name).map { (name, $0) }
+        })
     }
 
     /// Case-insensitive match score, or `nil` when `query` does not match at all:

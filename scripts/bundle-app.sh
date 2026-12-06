@@ -136,8 +136,9 @@ fi
 
 if [[ -z "$BINARY_PATH" ]]; then
   echo "Building Vapor (release)..."
-  swift build --package-path "$ROOT_DIR" -c release --product Vapor
-  BIN_DIR="$(swift build --package-path "$ROOT_DIR" -c release --show-bin-path)"
+  source "$ROOT_DIR/scripts/apple-toolchain.sh"
+  vapor_swift_build --package-path "$ROOT_DIR" -c release --product Vapor
+  BIN_DIR="$(vapor_swift_build --package-path "$ROOT_DIR" -c release --show-bin-path)"
   BINARY_PATH="$BIN_DIR/Vapor"
 fi
 
@@ -152,8 +153,14 @@ if [[ ! -d "$SPARKLE_SRC" ]]; then
   exit 1
 fi
 
-echo "Bundling $OUT_PATH (v$VERSION, build $BUILD_NUMBER)..."
-rm -rf "$OUT_PATH"
+# Assemble a sibling first so failed resource checks, signing, or notarization
+# preflight leave the previously installed bundle recoverable.
+FINAL_PATH="$OUT_PATH"
+mkdir -p "$(dirname "$FINAL_PATH")"
+STAGE="$(mktemp -d "$(dirname "$FINAL_PATH")/.vapor-package.XXXXXX")"
+trap 'rm -rf "$STAGE"' EXIT
+OUT_PATH="$STAGE/$(basename "$FINAL_PATH")"
+echo "Bundling $FINAL_PATH (v$VERSION, build $BUILD_NUMBER)..."
 mkdir -p "$OUT_PATH/Contents/MacOS" "$OUT_PATH/Contents/Frameworks" "$OUT_PATH/Contents/Resources"
 
 cp "$BINARY_PATH" "$OUT_PATH/Contents/MacOS/Vapor"
@@ -177,11 +184,33 @@ if [[ -d "$RES_SRC/Fonts" ]]; then
     fi
   done
 fi
-SWIFTPM_BUNDLE="$(dirname "$BINARY_PATH")/VaporMac_VaporApp.bundle"
-if [[ -d "$SWIFTPM_BUNDLE" ]]; then
-  ditto "$SWIFTPM_BUNDLE" "$OUT_PATH/Contents/Resources/VaporMac_VaporApp.bundle"
+# SwiftPM may nest resource bundles in the built tool's resources directory.
+# Admit model metadata and compiled Metal kernels before signing the application.
+PRODUCT_DIR="$(dirname "$BINARY_PATH")"
+for bundle in VaporMac_VaporApp VaporMac_VaporML VaporMac_BonsaiEngine VaporMac_ClefFlash VaporMac_WhistleEngine FluidAudio_LuxTtsG2pResources swift-transformers_Hub swift-crypto_Crypto; do
+  source_bundle="$PRODUCT_DIR/$bundle.bundle"
+  [[ -d "$source_bundle" ]] || source_bundle="$PRODUCT_DIR/../Resources/$bundle.bundle"
+  [[ -d "$source_bundle" ]] || { echo "Missing SwiftPM resources: $bundle.bundle" >&2; exit 1; }
+  ditto "$source_bundle" "$OUT_PATH/Contents/Resources/$bundle.bundle"
+done
+whistle_resources="$OUT_PATH/Contents/Resources/VaporMac_WhistleEngine.bundle/Contents/Resources"
+for resource in whistle.cact Whistle-NOTICES.txt; do
+  cmp "$ROOT_DIR/Vendor/WhistleEngine/Resources/$resource" "$whistle_resources/$resource"
+done
+shader_bundle="$PRODUCT_DIR/mlx-swift_Cmlx.bundle"
+[[ -d "$shader_bundle" ]] || shader_bundle="$PRODUCT_DIR/../Resources/mlx-swift_Cmlx.bundle"
+if [[ -s "$shader_bundle/Contents/Resources/default.metallib" ]]; then
+  ditto "$shader_bundle" "$OUT_PATH/Contents/Resources/mlx-swift_Cmlx.bundle"
+else
+  # An explicitly supplied executable may come from the command-line-only build engine.
+  python3 "$ROOT_DIR/scripts/build-mlx-kernels.py" "$OUT_PATH/Contents/Resources/mlx-swift_Cmlx.bundle"
 fi
-
+# Ship license and notice files alongside the code whose weights remain optional.
+LICENSES="$OUT_PATH/Contents/Resources/ThirdPartyLicenses"
+mkdir -p "$LICENSES"
+cp "$ROOT_DIR/Resources/Builtins/VaporAppCore-NOTICES.txt" "$LICENSES/"
+python3 "$ROOT_DIR/scripts/swift-notices.py" --check
+cp "$ROOT_DIR/Resources/Builtins/VaporSwift-NOTICES.txt" "$LICENSES/"
 ditto "$SPARKLE_SRC" "$OUT_PATH/Contents/Frameworks/Sparkle.framework"
 
 # Bundle built-in helper apps (VaporBrowser.app & VaporClaudeReset.app) when available.
@@ -215,6 +244,14 @@ cat > "$OUT_PATH/Contents/Info.plist" <<EOF
   <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
   <string>town.vapor.mac</string>
+  <key>CFBundleURLTypes</key>
+  <array><dict>
+    <key>CFBundleTypeRole</key><string>Viewer</string>
+    <key>CFBundleURLName</key><string>town.vapor.workspace</string>
+    <key>CFBundleURLSchemes</key><array><string>vapor</string></array>
+  </dict></array>
+  <key>VaporTerminalDictationProtocol</key>
+  <integer>1</integer>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
@@ -227,6 +264,8 @@ cat > "$OUT_PATH/Contents/Info.plist" <<EOF
   <string>${BUILD_NUMBER}</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Dictate a prompt using on-device speech recognition.</string>
   <key>LSUIElement</key>
   <true/>
   <key>NSHighResolutionCapable</key>
@@ -241,14 +280,37 @@ cat > "$OUT_PATH/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-# Normalize @rpath: remove any SwiftPM .build/ rpaths and add @executable_path/../Frameworks.
+# SwiftPM command-line products lack an app bundle's Copy Swift Libraries phase.
+# Use the selected Xcode runtime, so older supported Macs can load the app with
+# no developer tools installed.
+if [[ -z "${DEVELOPER_DIR:-}" && "$(xcode-select -p)" == */CommandLineTools ]]; then
+  export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+fi
+swiftc_path="$(xcrun --toolchain com.apple.dt.toolchain.XcodeDefault --find swiftc)"
+toolchain_lib="$(dirname "$(dirname "$swiftc_path")")/lib"
+runtime_sources=()
+for runtime_dir in "$toolchain_lib"/swift-*/macosx; do
+  [[ -d "$runtime_dir" ]] && runtime_sources+=(--source-libraries "$runtime_dir")
+done
+xcrun swift-stdlib-tool --copy --platform macosx --scan-executable "$OUT_PATH/Contents/MacOS/Vapor" \
+  --destination "$OUT_PATH/Contents/Frameworks" "${runtime_sources[@]}"
+required_runtimes="$(otool -L "$OUT_PATH/Contents/MacOS/Vapor" | awk 'index($1, "@rpath/libswift") == 1 && $1 ~ /\.dylib$/ { print substr($1, 8) }')"
+while IFS= read -r runtime_name; do
+  [[ -n "$runtime_name" ]] || continue
+  [[ "$runtime_name" != */* && -f "$OUT_PATH/Contents/Frameworks/$runtime_name" ]] || {
+    echo "Missing back-deployed Swift runtime: $runtime_name" >&2
+    exit 1
+  }
+done <<< "$required_runtimes"
+
+# Remove build-host paths and resolve application frameworks within the bundle.
 EXEC_BIN="$OUT_PATH/Contents/MacOS/Vapor"
 HAS_FRAMEWORKS_RPATH=0
 while IFS= read -r rpath; do
   [[ -z "$rpath" ]] && continue
   if [[ "$rpath" == "@executable_path/../Frameworks" ]]; then
     HAS_FRAMEWORKS_RPATH=1
-  elif [[ "$rpath" == *".build/"* ]]; then
+  elif [[ "$rpath" == *".build/"* || "$rpath" == /*.xctoolchain/* ]]; then
     install_name_tool -delete_rpath "$rpath" "$EXEC_BIN"
   fi
 done < <(
@@ -319,12 +381,23 @@ if [[ -d "$OUT_PATH/Contents/Helpers" ]]; then
   done
 fi
 sign_sparkle_framework "$SPARKLE_FW"
+for runtime in "$OUT_PATH/Contents/Frameworks"/libswift*.dylib; do
+  [[ ! -f "$runtime" ]] || sign_item "$runtime"
+done
 sign_item "$EXEC_BIN"
-sign_item "$OUT_PATH"
+if [[ -n "${APPLE_DEVELOPER_ID:-}" ]]; then
+  sign_item "$OUT_PATH" --entitlements "$ROOT_DIR/Resources/Vapor.entitlements"
+else
+  sign_item "$OUT_PATH"
+fi
 
 echo "Verifying code signature..."
 codesign --verify --deep --strict --verbose=2 "$OUT_PATH"
+python3 "$ROOT_DIR/scripts/verify-app-linkage.py" "$OUT_PATH"
 if [[ "$PRESERVE_BROWSER_SIGNATURE" -eq 1 ]]; then
   python3 "$ROOT_DIR/scripts/verify-embedded-browser.py" "$BROWSER_APP" "$OUT_PATH/Contents/Helpers/VaporBrowser.app"
 fi
-echo "Successfully bundled $OUT_PATH"
+# Both bundle paths are on the destination volume. An interrupted replacement
+# leaves either the previous complete app or the validated candidate installed.
+python3 "$ROOT_DIR/scripts/publish-app-bundle.py" "$OUT_PATH" "$FINAL_PATH"
+echo "Successfully bundled $FINAL_PATH"

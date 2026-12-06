@@ -3,8 +3,7 @@ import SwiftUI
 import VaporMacCore
 import VaporUI
 
-/// The main window: sessions on the left, the selected one (or a new one, or Settings) on
-/// the right. The menu bar panel stays the quick glance; this is where a session is read.
+/// The main window: two-column split (`Regular >= 620pt`) or single-column stack (`Compact < 620pt == iOS`).
 struct MainWindowView: View {
     @Bindable var store: PoolStore
     @Bindable var model: MainWindowModel
@@ -14,29 +13,25 @@ struct MainWindowView: View {
     let onQuit: () -> Void
 
     var body: some View {
-        ZStack(alignment: .topLeading) {
-            HStack(spacing: 0) {
-                MainSidebarView(store: store, model: model, overlayCoordinator: overlayCoordinator)
-                    .frame(width: MainWindowMetrics.sidebarWidth)
+        GeometryReader { geo in
+            let viewport = VaporAppCoreBridge.shared.viewportClass(widthPoints: Double(geo.size.width))
 
-                Rectangle()
-                    .fill(VaporTheme.rule)
-                    .frame(width: 0.5)
-
-                VStack(spacing: 0) {
-                    detailStrip
-                    VaporHairline(subtle: true)
-                    banners
-                    detail
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                    hintBar
+            ZStack(alignment: .topLeading) {
+                if model.showsSessionHistory {
+                    VaporSessionHistoryView(client: store.client, hosts: store.state.hosts, hostID: store.state.selectedHostId) {
+                        model.showsSessionHistory = false
+                    }.padding(.top, model.titlebarHeight)
+                        .id(SessionHistoryScope(client: store.client, hostID: store.state.selectedHostId, hosts: store.state.hosts))
+                } else if viewport == .compact {
+                    compactLayout
+                } else {
+                    regularLayout
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                .background(VaporTheme.panelBg)
-            }
 
-            VaporMenuOverlayHost(coordinator: overlayCoordinator)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                VaporMenuOverlayHost(coordinator: overlayCoordinator)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
         }
         .coordinateSpace(name: "vaporPanel")
         .frame(
@@ -47,28 +42,201 @@ struct MainWindowView: View {
             alignment: .topLeading
         )
         .background(VaporTheme.panelBg)
+        .vaporSessionSlots(tasks: store.state.filteredTasks, client: store.allowConnections ? store.client : nil, hostId: store.state.selectedHostId)
+        .environment(\.vaporBlobSource, store.allowConnections && store.isConnected ? VaporBlobSource(client: store.client, hostId: store.state.selectedHostId) : nil)
         .ignoresSafeArea()
         .onAppear { model.syncSelection(store) }
-        .onChange(of: model.ordered(store).map(\.id)) { _, _ in
+        .onChange(of: model.ordered(store).map(\.hostIdentity)) { _, _ in
             model.syncSelection(store)
         }
         .onChange(of: model.filter) { _, _ in
             model.syncSelection(store)
         }
         .onChange(of: store.lastDispatchedTaskId) { _, id in
-            // A session started from here is the one to look at next.
             guard let id, model.pane == .newSession else { return }
             model.filter = ""
-            model.select(id)
+            model.select(id, store: store, pushCompactDetail: true)
         }
         .onChange(of: model.pane) { _, _ in
             overlayCoordinator.dismiss()
         }
     }
 
+    // MARK: - Regular (`>= 620pt`) Two-Column Split Layout
+
+    private var regularLayout: some View {
+        HStack(spacing: 0) {
+            MainSidebarView(store: store, model: model, overlayCoordinator: overlayCoordinator)
+                .frame(width: MainWindowMetrics.sidebarWidth)
+
+            Rectangle()
+                .fill(VaporTheme.rule)
+                .frame(width: 0.5)
+
+            VStack(spacing: 0) {
+                detailStrip
+                VaporHairline(subtle: true)
+                banners
+                detail
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                hintBar
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .background(VaporTheme.panelBg)
+        }
+    }
+
+    // MARK: - Compact (`< 620pt`) Single-Column Stack (`Narrow Mac == iOS`)
+
+    private var showsCompactSessionListRoot: Bool {
+        model.pane == .sessions && !model.compactShowsDetail
+            && !(store.isConnected && store.state.filteredTasks.isEmpty)
+    }
+
+    private var compactLayout: some View {
+        VStack(spacing: 0) {
+            if showsCompactSessionListRoot {
+                MainSidebarView(
+                    store: store,
+                    model: model,
+                    overlayCoordinator: overlayCoordinator,
+                    isCompact: true
+                )
+            } else {
+                compactTopStrip
+                VaporHairline(subtle: true)
+                banners
+                compactContent
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            }
+
+            compactModeBar
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(VaporTheme.panelBg)
+    }
+
+    private var compactTopStrip: some View {
+        HStack(spacing: 8) {
+            Spacer(minLength: max(0, model.windowButtonsInset - 8))
+
+            if (model.pane == .sessions && model.compactShowsDetail) || model.pane == .newSession {
+                Button {
+                    model.compactShowsDetail = false
+                    model.pane = .sessions
+                } label: {
+                    HStack(spacing: 4) {
+                        VaporGlyphIcon(glyph: .chevronLeft, size: 12)
+                        Text("Sessions")
+                            .font(VaporFont.regular(11.5))
+                    }
+                    .foregroundStyle(VaporTheme.inkMuted)
+                    .padding(.horizontal, 7)
+                    .frame(height: 24)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(VaporTheme.fieldBg)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(VaporTheme.ruleSubtle, lineWidth: 0.5)
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("vapor.compact.back")
+            }
+
+            switch model.pane {
+            case .sessions:
+                if store.isConnected, model.compactShowsDetail, let task = model.selectedTask(store) {
+                    Text(TaskPresentation.title(task))
+                        .font(VaporFont.regular(12.5))
+                        .foregroundStyle(VaporTheme.ink)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                } else {
+                    stripTitle(showsComposerInSessions ? "New session" : "Sessions")
+                }
+                Spacer(minLength: 4)
+                if store.isConnected, model.compactShowsDetail, let task = model.selectedTask(store),
+                   SessionActions.canOpenInRex(task)
+                {
+                    Button("Rex") {
+                        Task { await store.focusTask(task) }
+                    }
+                    .buttonStyle(VaporActionButtonStyle(variant: .inverted, compact: true))
+                }
+            case .newSession:
+                stripTitle("New session")
+                Spacer(minLength: 4)
+            case .pool:
+                stripTitle("Pool")
+                Spacer(minLength: 4)
+            case .forum:
+                stripTitle("Forum")
+                Spacer(minLength: 4)
+            case .settings:
+                stripTitle("Settings")
+                Spacer(minLength: 4)
+            }
+        }
+        .padding(.trailing, 12)
+        .frame(height: model.titlebarHeight)
+        .background(WindowDragArea())
+    }
+
+    @ViewBuilder
+    private var compactContent: some View {
+        switch model.pane {
+        case .pool:
+            compactPoolView
+        default:
+            detail
+        }
+    }
+
+    private var compactPoolView: some View {
+        VaporSmoothScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                if store.isConnected {
+                    AccountsSection(store: store, overlayCoordinator: overlayCoordinator, detailed: true)
+                } else {
+                    DaemonRecoveryView(store: store, onShowSettings: { model.showSettings(.general) })
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+            .padding(.bottom, 20)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+
+    private var compactModeBar: some View {
+        let selected: VaporSurfaceTab = switch model.pane {
+        case .sessions, .newSession: .sessions
+        case .pool: .pool
+        case .forum: .forum
+        case .settings: .settings
+        }
+        return VaporSurfaceTabBar(selected: selected,
+                                  sessions: store.state.filteredTasks.filter { $0.state.isActive }.count,
+                                  needsYou: store.state.filteredTasks.filter(\.needsYou).count,
+                                  questions: store.forumSnapshot.unansweredOwnerQuestions.count) { tab in
+            switch tab {
+            case .sessions:
+                model.compactShowsDetail = false
+                model.pane = .sessions
+            case .pool: model.showPool()
+            case .forum: model.showForum()
+            case .settings: model.showSettings()
+            }
+        }
+    }
+
     // MARK: - Strip above the detail (shares the title bar)
 
-    /// With nothing to list, the sessions pane is the place to start one.
     private var showsComposerInSessions: Bool {
         model.pane == .sessions && store.isConnected && store.state.filteredTasks.isEmpty
     }
@@ -86,6 +254,15 @@ struct MainWindowView: View {
             case .newSession:
                 stripTitle("New session")
                 Spacer()
+            case .pool:
+                stripTitle("Pool")
+                Spacer()
+            case .forum:
+                stripTitle("Forum")
+                Spacer()
+                Text("@vapor/forum")
+                    .font(VaporFont.regular(10.5))
+                    .foregroundStyle(VaporTheme.inkSubtle)
             case .settings:
                 stripTitle("Settings")
                 Spacer()
@@ -133,6 +310,26 @@ struct MainWindowView: View {
                 onCheckForUpdates: onCheckForUpdates,
                 onQuit: onQuit
             )
+        case .pool:
+            compactPoolView
+        case .forum:
+            VaporForumWorkspaceView(
+                snapshot: store.forumSnapshot,
+                selectedThreadId: $store.selectedForumThreadId,
+                filter: $store.forumFilter,
+                client: store.allowConnections ? store.client : nil,
+                hostId: store.state.selectedHostId, handoff: $store.workspacePageHandoff,
+                onAnswerQuestion: { question, answer, keep in
+                    await store.answerForumQuestion(question, answer: answer, keepDecision: keep)
+                },
+                onPostReply: { thread, body in
+                    await store.postForumReply(thread: thread, bodyMd: body)
+                }
+            )
+            .id(ForumConnection(mode: store.connectionMode, hostId: store.state.selectedHostId))
+            .task(id: ForumConnection(mode: store.connectionMode, hostId: store.state.selectedHostId, online: store.isConnected)) {
+                await store.openForum()
+            }
         case .newSession:
             if store.isConnected {
                 NewSessionView(store: store, model: model, overlayCoordinator: overlayCoordinator)
@@ -145,7 +342,6 @@ struct MainWindowView: View {
             } else if let task = model.selectedTask(store) {
                 SessionDetailView(task: task, store: store, model: model)
             } else if store.state.filteredTasks.isEmpty {
-                // Nothing running: the useful thing to offer is a way to start.
                 NewSessionView(store: store, model: model, overlayCoordinator: overlayCoordinator)
             } else {
                 VStack(alignment: .leading, spacing: 6) {
@@ -174,7 +370,6 @@ struct MainWindowView: View {
 
     private typealias Hint = (tokens: [VaporKeyToken], label: String)
 
-    /// The keys that matter on this pane, most useful first.
     private var hints: [Hint] {
         switch model.pane {
         case .sessions:
@@ -193,13 +388,15 @@ struct MainWindowView: View {
             ]
         case .newSession:
             return [([.command, .returnKey], "Dispatch"), ([.text("esc")], "Back to sessions")]
+        case .pool:
+            return [([.text("esc")], "Back to sessions"), ([.command, .text("N")], "New session")]
+        case .forum:
+            return [([.text("esc")], "Back to sessions"), ([.command, .text("N")], "New session")]
         case .settings:
             return [([.text("esc")], "Back to sessions"), ([.command, .text("N")], "New session")]
         }
     }
 
-    /// As many hints as the pane has room for; a narrow window drops the later ones
-    /// instead of pushing the layout wider than the window.
     private var hintBar: some View {
         let all = hints
         return VStack(spacing: 0) {
@@ -341,7 +538,6 @@ struct NewSessionView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
-    /// A session needs an account to run on. Without one, that is the first thing to do.
     private var noAccounts: some View {
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         return HStack(alignment: .center, spacing: 12) {
@@ -368,7 +564,6 @@ struct NewSessionView: View {
         .overlay(shape.strokeBorder(VaporTheme.ruleSubtle, lineWidth: 0.5))
     }
 
-    /// Projects with a Rex session open come first: they are what is being worked on.
     private var projects: [ProjectInfo] {
         let all = store.state.filteredProjects
         let active = all.filter(\.activeRexSession)

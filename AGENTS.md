@@ -26,13 +26,17 @@ All coding and writing agents must read and obey synced [`WRITING.md`](WRITING.m
 - The bundled browser comes only from `Resources/Builtins/browser-release.json`. To move it, update the pin (version, source commit, and asset digest) and `LocalBrowserDiscovery.pinnedVersion` together; `scripts/stage-browser-release.py` admits the release and `scripts/verify-embedded-browser.py` checks the shipped bytes.
 - After the release run passes, install the zip to `/Applications`, relaunch, and check codesign, Gatekeeper, and `vapor doctor`.
 
+Apple targets use SwiftPM 6.2+ package traits to link only FluidAudio speech recognition. The Foundation-only client remains available to the Swift 6.0 Linux CI image through its versioned manifest.
+
+The iOS release target can be linked for real arm64 devices without installing on one. Run `bash scripts/check-ios.sh Release device` on the `mac-native` lane to validate the device SDK slice, Metal kernels, third-party notices and production APNs configuration. Use `bash scripts/check-ios.sh Debug` for the simulator app consumed by journeys.
+
 ## Architecture and Linux-first CI
 
-- **`VaporMacCore`** (`Sources/VaporMacCore/`) is Foundation-only and Linux-compatible. All wire models, reducers, formatters, discovery helpers, and `FlightRecorder` live here and are tested on Linux CI (`swift test --filter VaporMacCoreTests`) alongside `budgets.json` latency and duration gates.
+- **`VaporMacCore`** (`Sources/VaporMacCore/`) is UI-free and Linux-compatible. On Apple platforms the Rust SDK owns live connections, shared projections and the durable paired replica. All wire models, reducers, formatters, discovery helpers, and `FlightRecorder` live here and are tested on Linux CI (`swift test --filter VaporMacCoreTests`) alongside `budgets.json` latency and duration gates.
 - **`VaporUI`** (`Sources/VaporUI/`) holds shared SwiftUI tokens and components across macOS and iOS.
 - **`VaporApp`** (`Sources/VaporApp/`) is the macOS 14+ SwiftUI + AppKit menu bar and main-window shell (`#if os(macOS)`). Verify macOS builds with:
   ```bash
-  swift build --disable-sandbox -Xswiftc -warnings-as-errors
+  bash scripts/check-apple.sh
   ```
 - Run `ci-cost-lint` before opening a PR on public repositories:
   ```bash
@@ -71,7 +75,7 @@ python3 scripts/scenario-server.py --self-test
 
 ## Home view journeys
 
-Cloud client changes require the Worker golden fixture in `Tests/VaporMacCoreTests/Fixtures/cloud-contract-v1.json` to match `vaportown` byte for byte. Run `swift test` on macOS for the native auth-race and subprocess cancellation tests as well as core tests. `bash scripts/check-ios.sh` and `bash scripts/check-ios.sh Release` verify generated APNs configuration and both companion builds. No test may use a live token or provider account.
+Cloud client changes require the Worker golden fixture in `Tests/VaporMacCoreTests/Fixtures/cloud-contract-v1.json` to match `vaportown` byte for byte. Run `bash scripts/check-apple.sh` on macOS for the native auth-race and subprocess cancellation tests as well as core tests. `bash scripts/check-ios.sh` and `bash scripts/check-ios.sh Release` verify generated APNs configuration and both companion builds. No test may use a live token or provider account.
 
 The offscreen `cloud-host-and-auth-recovery` journey renders shipping Mac views with synthetic host, subscription, and device-approval state. Replay it with the pinned `ra walk` command below in the `mac-ui` lane. It checks layout and state projection; the Worker integration and Swift network tests cover protocol behavior. Signed iOS distribution and live APNs delivery need separate live evidence.
 
@@ -110,7 +114,7 @@ Give it `SCRIPT=steps.json` and the app drives its own window (`Sources/VaporApp
 
 These journeys require macOS and render offscreen with activation prohibited. They inspect the Needs you, Working, and Ready sections, long project labels, many sessions with a multiline composer, attachment chips, finished-only history, the searchable project picker with worktrees, the menu bar count badge, and daemon-offline recovery affordances; they do not exercise network or click behavior. Run the scenario-server + `agent-desktop` harness above in the `mac-ui` lane for typing a two-line prompt (Return makes a new line and the field grows), keyboard dispatch with a task-row and Needs you assertion on Home, tab closing, inline Add account, and Settings navigation. No native UI harness may run directly on the owner's screen.
 
-The browser journey uses the shipping Home view with synthetic open tabs, an empty browser, stopped and missing installation states, and a recoverable error. The persistent browser open action (`vapor.browser.open`) stays available when `vapord` is offline; clicking a tab row shows that specific tab. `BrowserOpenTests` exercise typed `listTabs` -> `openTab` (only when empty) -> `showWindow` RPC, service-start failure, installer recovery, and repeated-click protection using a mock `URLSession` and injected process callbacks. Run headless native tests with full Xcode selected: `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test --disable-sandbox` under `host-run --lane=mac-native --mode=heavy`. The journey requires the `mac-ui` lane even though its windows are never ordered onscreen; do not add `--local` to bypass placement.
+The browser journey uses the shipping Home view with synthetic open tabs, an empty browser, stopped and missing installation states, and a recoverable error. The persistent browser open action (`vapor.browser.open`) stays available when `vapord` is offline; clicking a tab row shows that specific tab. `BrowserOpenTests` exercise typed `listTabs` -> `openTab` (only when empty) -> `showWindow` RPC, service-start failure, installer recovery, and repeated-click protection using a mock `URLSession` and injected process callbacks. Run headless native tests with full Xcode selected: `bash scripts/check-apple.sh` under `host-run --lane=mac-native --mode=heavy`. The journey requires the `mac-ui` lane even though its windows are never ordered onscreen; do not add `--local` to bypass placement.
 
 ## iOS view journey
 
@@ -121,3 +125,14 @@ host-run --lane=mac-ui --mode=heavy --label=vapor-ios-journey --artifacts=.ra/wa
 ```
 
 The dedicated runner needs Xcode, XcodeGen, and an available iOS simulator runtime. The script creates a fresh owned simulator, verifies app-exported projection assertions before each screenshot, then terminates the app and shuts down and deletes only that simulator. It fails outside a `mac-ui` lease. Preview initialization skips Keychain and lifecycle networking, blocks accidental HTTP, disables interaction, and never requests APNs permissions. The checkpoints cover onboarding, selected-host tasks and quotas, and subscription and login recovery; they are layout and state evidence, not a live auth interaction or live APNs qualification. Inspect every PNG and `runner.json` cleanup evidence. Never add `--local` to bypass placement.
+
+The offline Forum checkpoints use a fixture SQLite database in the fresh simulator. The real application queues a post, terminates, then reopens the thread with its original body and both pending operations.
+
+The New Task checkpoints open the real composer on a clean simulator, check that dictation is ready with the microphone idle, then focus the UIKit editor and verify the visible keyboard strip. The empty prompt cannot dispatch.
+
+
+The visible scroll timing test uses 100 synthetic sessions in the real compact Mac window. Run it on the scheduled display with `host-run --lane=mac-ui --mode=heavy --label=vapor-scroll-timing --artifacts=dist/scroll-performance.json -- env DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer VAPOR_SCROLL_RECEIPT=dist/scroll-performance.json bash scripts/check-apple.sh release VaporAppTests.DisplayScrollTests`. It measures main-thread display-link callback intervals during actual scrolling. The receipt records the display’s maximum refresh rate, how far the content scrolled, visibility and timing samples. Runners with a lower refresh rate write the detected value and skip the measurement.
+
+## Rust SDK parity
+
+Apple builds resolve the immutable Rust XCFramework pinned by `Resources/Builtins/app-core-release.json`. Run `python3 scripts/check-app-core-sdk.py --release` after any pin update to check the generated Swift bindings, surface tokens and redistributable notices against the same GitHub release.

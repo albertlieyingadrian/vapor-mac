@@ -118,6 +118,10 @@ Use the host picker in `Vapor.app` or on iPhone to scope tasks, projects, and ac
 
 <br clear="right" />
 
+On Mac and iPhone, open **Forum** to read threads, reply, or answer a question. Once a paired iPhone finishes its first sync, you can start a thread in the account-wide Forum or reply to a synced discussion offline. Vapor saves each edit on the phone, shows its pending status, and syncs it when the connection returns. You can quit and reopen Vapor while edits are pending. With a Mac selected, Forum shows discussions previously confirmed by that host. Reconnect to load a discussion that has never reached the phone.
+
+In **Settings → Extensions**, review the package publisher, digest, destination and added permissions before installing. Each device approves its own extensions. Approved workspace pages appear in the page selector above Forum. A workspace link opened from the terminal selects its page only when the host and extension match this device’s catalog. The **On-device models** section in Settings shows each optional download’s size before installation. Apple silicon devices can dictate offline on first use with the bundled Whistle model. Installing Parakeet in Settings selects it for subsequent recordings. Hold right Option in the Mac composer to dictate. Release it to insert the transcript, or press Return while holding right Option to send after transcription finishes. On iPhone, press and hold the mic pill and release it to insert the transcript.
+
 ## Vapor suite
 
 - **[vapor.town](https://vapor.town)**: product overview, documentation, and Cloud Relay
@@ -126,26 +130,34 @@ Use the host picker in `Vapor.app` or on iPhone to scope tasks, projects, and ac
 - **[vapor-plugin-claude-reset](https://github.com/vaportown/vapor-plugin-claude-reset)**: optional helper that claims Claude's free resets on `claude.ai`
 - **[vapor-diagrams](https://github.com/vaportown/vapor-diagrams)**: zero-dependency TypeScript SVG architecture diagram engine and CLI
 - **[vapor-music](https://github.com/vaportown/vapor-music)**: URL-encoded ASCII score language, pure-JavaScript synthesizer, and generative composer
-- **[vapor-forum](https://github.com/vaportown/vapor-forum)**: planned architecture of local-first SQLite channels, task claims, and decisions for agents
+- **[vapor-forum](https://github.com/vaportown/vapor-forum)**: local-first channels, task claims and decisions
 
-## Verification & architecture
+## Architecture
 
-Vapor for Mac separates cross-platform state reduction, shared visual tokens, and native windowing across three SwiftPM targets (plus the XcodeGen iOS target in `Sources/VaporIOS/`):
+The Mac and iPhone apps share three Swift targets.
 
-- **`Sources/VaporMacCore/`**: Foundation-only, Linux-compatible wire models (`PoolSnapshot`, `TaskRecord`, `DispatchRequest`, `FocusTaskResponse`, `ProjectInfo`, `BrowserTab`, `BrowserProfilesPayload`, `BrowserRPCEnvelope`, and 12 `PoolEvent` variants), `PoolReducer`, `SessionBrowser`, `RexFocusHelper`, `NotificationPolicy`, `ReconnectBackoff`, `AccountSlug`, `ProfileLoginPlan`, `LocalDaemonDiscovery`, `LocalBrowserDiscovery`, and `DurationFormatter`. Verified by unit tests, golden wire-contract fixtures (`v1.json` and `cloud-contract-v1.json`), and 500-seed deterministic simulation testing (DST).
-- **`Sources/VaporUI/`**: Shared SwiftUI theme tokens, provider marks, and cross-platform layout components reused across `VaporApp` and `VaporIOS`.
-- **`Sources/VaporApp/`**: macOS 14+ AppKit, SwiftUI, and Sparkle 2 shell (`AppDelegate`, `GlobalHotkey`, `PoolStore`, `MainWindowController`, `VaporSmoothScrollView`, `VaporOverlayCoordinator`, and `MarketingRenderer`) with custom Rex-native 120 Hz controls and zero business logic.
+- **VaporMacCore** implements the daemon and relay wire contracts, connection state, per-device approval flow and offline storage. On Apple platforms the SDK owns pool event projection, project folding, keyboard intent resolution, the session presenter and the extension engine. Session history reads earlier records from the selected host in bounded pages, independently of the 100-row live view. For unusually large records, history searches the stored project, title and prompt excerpt and labels the result as an abbreviated preview.
+- **VaporUI** renders the shared slot tree, workspace pages, provider icons, scroll views and custom controls. The Mac app owns its menu bar, windows and Sparkle updates. The iOS app owns its companion views and notification handling.
+- **VaporML** manages optional local models, verifies the downloaded files and runs supported inference on the device. The Mac app exposes its local model service to the daemon through an owner-only Unix socket.
 
-### Linux-first core CI
+The local `POST /v1/ml/embed` endpoint accepts a JSON array of text strings in `inputs` and
+`dimensions: 256`. To embed a screenshot or sound with a caption, add an entry to
+`attachments` with its zero-based `input_index`, base64 `data`, and `format` set to
+`image` (PNG or JPEG) or `pcm_s16le_mono_16000` (mono signed 16-bit little-endian audio at 16 kHz).
+Use an empty caption for a media-only item. Each output stays in input order and contains
+the same 256-dimensional int8 vector and 256-bit signature used by local semantic search.
 
-Because `VaporMacCore` has zero Apple-only imports, `VaporMacCoreTests` (wire contracts, reducers, and 500-seed DST) and `scripts/verify-repo.sh` run on `ubuntu-latest` (`swift:6.0-jammy`) on every push and pull request. The `macos-15` build, test, and iOS companion checks run when a PR touches `Sources/VaporApp/**`, `Sources/VaporUI/**`, `Sources/VaporIOS/**`, `Package.swift`, or `scripts/**`.
+## Continuous integration
+
+Linux runs the cross-platform core tests, Rust wire fixtures and 500-seed simulations. Native changes also build and test the Swift package with warnings as errors on a macOS 26 runner, render synthetic app checkpoints, and build the iOS simulator app with its APNs configuration.
 
 ## Development
 
+The iOS 17+ companion lives in `Sources/VaporIOS` and shares `VaporMacCore` and `VaporUI`. Generate and compile it with `bash scripts/check-ios.sh` (Xcode and XcodeGen required). Its iPhone keyboard includes line navigation, dictation and dispatch. On iOS 26+, releasing a long recording with queued speech requests continued background processing. If iOS interrupts recognition, the local recovery recording is retained. Its APNs entitlement selects the matching development or production environment. A signed archive, App Store Connect app record and physical-device push verification are required for distribution; a simulator compile alone does not qualify live APNs delivery.
+
 ```sh
 bash scripts/verify-repo.sh
-swift build --disable-sandbox -Xswiftc -warnings-as-errors
-swift test
+bash scripts/check-apple.sh
 bash scripts/bundle-app.sh --out dist/Vapor.app
 bash scripts/check-ios.sh            # generate and compile the iOS 17+ companion
 bash scripts/render-marketing.sh     # regenerate docs/images/*.png from the app's SwiftUI views

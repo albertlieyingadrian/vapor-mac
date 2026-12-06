@@ -1,19 +1,38 @@
 #if DEBUG
 import Foundation
+import UIKit
 import VaporMacCore
 
 enum IOSPreviewScenario: String, CaseIterable {
     case onboarding
     case tasks
+    case sessionDetail = "session-detail"
+    case voiceComposer = "voice-composer"
+    case composerKeyboard = "composer-keyboard"
     case pool
+    case offlineForumEdit = "offline-forum-edit"
+    case offlineForumReopened = "offline-forum-reopened"
     case subscriptionExpired = "subscription-expired"
     case authExpired = "auth-expired"
     case deviceApproval = "device-approval"
+
+    static var current: IOSPreviewScenario? {
+        ProcessInfo.processInfo.environment["VAPOR_IOS_PREVIEW_SCENARIO"].flatMap(Self.init(rawValue:))
+    }
 }
 
 /// Real-view visual fixtures. Release builds do not contain this launcher or its fixture data.
 @MainActor
 enum IOSPreview {
+    static weak var focusedEditor: UITextView?
+    static var keyboardVisible: Bool {
+        guard let editor = focusedEditor, editor.isFirstResponder,
+              let row = editor.inputAccessoryView as? UIStackView, row.window != nil else { return false }
+        let tools = row.arrangedSubviews.compactMap { $0 as? UIButton }
+        return tools.compactMap(\.currentTitle) == ["Esc", "↑", "↓", "Voice", "⌘↩"]
+            && tools[3].isEnabled && !tools[4].isEnabled
+    }
+
     static let now: UInt64 = 1_765_000_600
 
     static func configure(_ store: IOSPoolStore, scenario: IOSPreviewScenario) {
@@ -52,6 +71,11 @@ enum IOSPreview {
             selectedHostId: "studio", metadata: ["preview": "synthetic"], lastSnapshotAtSecs: now
         )
         switch scenario {
+        case .sessionDetail:
+            store.pushTaskId = "studio-review"
+        case .offlineForumEdit, .offlineForumReopened:
+            store.state.selectedHostId = nil
+            store.selectedTab = .forum
         case .pool:
             store.selectedTab = .pool
         case .subscriptionExpired:
@@ -65,11 +89,21 @@ enum IOSPreview {
         }
     }
 
-    static func writeCheckpoint(_ store: IOSPoolStore) {
-        guard let raw = ProcessInfo.processInfo.environment["VAPOR_IOS_PREVIEW_SCENARIO"],
-              let scenario = IOSPreviewScenario(rawValue: raw) else { return }
+    static func writeCheckpoint(_ store: IOSPoolStore, voiceComposerReady: Bool? = nil, forumReady: Bool? = nil) {
+        guard let scenario = IOSPreviewScenario.current else { return }
         let valid: Bool
         switch scenario {
+        case .offlineForumEdit, .offlineForumReopened:
+            guard let forumReady else { return }
+            valid = forumReady && store.selectedTab == .forum && store.isSignedIn
+        case .composerKeyboard:
+            guard let voiceComposerReady else { return }
+            valid = voiceComposerReady && keyboardVisible && store.isSignedIn
+        case .voiceComposer:
+            guard let voiceComposerReady else { return }
+            valid = voiceComposerReady && store.isSignedIn && store.state.selectedHostId == "studio"
+        case .sessionDetail:
+            valid = store.selectedTab == .tasks && store.inspectedTaskIdentity == "studio:studio-review" && store.pushTaskId == nil
         case .onboarding:
             valid = !store.isSignedIn && store.state.accounts.isEmpty && store.errorMessage == nil
         case .tasks:

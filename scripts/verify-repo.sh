@@ -6,10 +6,24 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 python3 - <<'PY'
-import json, pathlib, re, sys
+import hashlib, json, pathlib, re, sys
 
 root = pathlib.Path(".")
 errors = []
+
+whistle = root / "Vendor/WhistleEngine/Resources/whistle.cact"
+if not whistle.is_file() or hashlib.sha256(whistle.read_bytes()).hexdigest() != "b6e02f048568ac5d01a2042556c658061e699acbc0aa2a1439f52f3d461dffeb":
+    errors.append("bundled Whistle does not match the pinned Cactus Compute model")
+
+# Verify the checked-in compiler output and its runtime headers on every platform.
+# Reproduce from pinned releases on Apple silicon with scripts/vendor-whistle-runtime.py --check.
+generated = root / "Vendor/WhistleRuntime/generated"
+runtime_digest = hashlib.sha256()
+for file in sorted(generated.rglob("*")):
+    if file.is_file():
+        runtime_digest.update(str(file.relative_to(generated)).encode() + b"\0" + hashlib.sha256(file.read_bytes()).digest())
+if runtime_digest.hexdigest() != "ca5d39c77ca3fcc0721c43a6c103b84c7eafdbd2f71cbc03ae6d1abaa19d2367":
+    errors.append("vendored Whistle runtime differs from its pinned generated tree")
 
 # 1. All GitHub Actions workflows must declare permissions and SHA-pin all external uses:
 for wf in sorted(root.glob(".github/workflows/*.y*ml")):
@@ -63,6 +77,20 @@ for swift_file in sorted((root / "Sources").rglob("*.swift")):
     if "raw.githubusercontent.com/vaportown/" in swift_file.read_text(encoding="utf-8") and "/main/scripts/" in swift_file.read_text(encoding="utf-8"):
         errors.append(f"{swift_file}: installs from the mutable main branch; use a release tag")
 
+# Core screens use the same Rex interaction primitives on every Apple surface.
+screens = list((root / "Sources/VaporApp/MainWindow").glob("*View.swift"))
+screens += list((root / "Sources/VaporIOS").glob("*.swift"))
+screens += [root / "Sources/VaporUI/VaporForumWorkspaceView.swift"]
+stock_control = re.compile(r"\b(Menu|NSMenu|NSPopover|Picker|NSPopUpButton|TabView|List|Form|ScrollView)\s*[({]|\.contextMenu\b")
+for swift_file in screens:
+    for number, line in enumerate(swift_file.read_text().splitlines(), 1):
+        code = line.split("//", 1)[0]
+        if stock_control.search(code):
+            errors.append(f"{swift_file}:{number}: use the shared Vapor control or scroller")
+        # Sign-in presents Apple's authentication browser for the system cookie session.
+        if ".sheet(" in code and swift_file.name != "OnboardingSignInView.swift":
+            errors.append(f"{swift_file}:{number}: retain navigation in the responsive surface")
+
 if errors:
     print("verify-repo FAILED:", file=sys.stderr)
     for err in errors:
@@ -72,6 +100,7 @@ if errors:
 print("verify-repo OK (workflows SHA-pinned with permissions; VaporMacCore pure; no personal paths; iOS version matches).")
 PY
 
+python3 scripts/check-app-core-sdk.py
 python3 scripts/test-browser-helper.py
 python3 scripts/test-stage-browser-release.py
 python3 scripts/stage-browser-release.py --pin Resources/Builtins/browser-release.json --check-pin
