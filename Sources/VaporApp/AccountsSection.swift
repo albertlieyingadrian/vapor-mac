@@ -11,10 +11,19 @@ struct AccountsSection: View {
     /// With room to spare (Settings in the main window) each account shows full-width
     /// meters with the time until each window resets, instead of the inline pair.
     var detailed = false
+    private struct RunwayRead: Equatable {
+        let endpoint: DaemonEndpoint
+        let meters: Set<TrailRunways.Meter>
+        let refresh: Int
+    }
+    @State private var refresh = 0
     @State private var pendingForceRemove: (id: String, activeSessions: UInt32)?
 
     var body: some View {
         let accounts = store.state.filteredAccounts
+        let read: RunwayRead? = if detailed, case .local(let endpoint) = store.connectionMode, endpoint.isLocalLoopback {
+            RunwayRead(endpoint: endpoint, meters: TrailRunways.meters(in: accounts), refresh: refresh)
+        } else { nil }
         let readyCount = accounts.filter { $0.readiness.isReady }.count
 
         VStack(alignment: .leading, spacing: 0) {
@@ -38,7 +47,10 @@ struct AccountsSection: View {
                                     .foregroundStyle(VaporTheme.inkSubtle)
 
                                 Button {
-                                    Task { await store.syncUsage(userInitiated: true) }
+                                    Task {
+                                        await store.syncUsage(userInitiated: true)
+                                        if detailed { refresh &+= 1 }
+                                    }
                                 } label: {
                                     Text(freshness)
                                         .font(VaporFont.regular(10.5))
@@ -70,6 +82,9 @@ struct AccountsSection: View {
                 }
                 .padding(.horizontal, VaporTheme.horizontalMargin)
             }
+        }
+        .task(id: read) {
+            if let read { await store.refreshTrailRunways(for: read.meters) }
         }
     }
 
@@ -226,12 +241,20 @@ struct AccountsSection: View {
 
             if detailed, let usage = account.usage, hasUsage {
                 LiveClock(store: store) { now in
-                    VStack(spacing: 6) {
+                    VStack(alignment: .leading, spacing: 6) {
                         if let fiveHour = usage.fiveHour {
                             VaporPrecisionMeter(title: "5h", window: fiveHour, nowSecs: now)
                         }
                         if let weekly = usage.weekly {
                             VaporPrecisionMeter(title: "7d", window: weekly, nowSecs: now)
+                        }
+                        if store.connectionMode.isLocalLoopback {
+                            let estimate = store.trailRunways.description(for: account, at: now)
+                            Text(estimate.map { "Trail · " + $0 } ?? "Trail estimate unavailable")
+                                .font(VaporFont.regular(10.5))
+                                .foregroundStyle(VaporTheme.inkMuted)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .help("Trail uses recent local meter readings. The estimate refreshes when usage changes while Accounts is open.")
                         }
                     }
                     .padding(.leading, 21)
