@@ -1,0 +1,67 @@
+name: Qualify bounded Swift code scanning
+
+on:
+  push:
+    branches: [qualify/bounded-swift-codeql]
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: macos-26 # cost-lint: native-surface
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: a1367f82e62b121c59496b30153b83a784087660
+          persist-credentials: false
+      - name: Select Xcode and check the Metal toolchain before tracing
+        run: |
+          set -euo pipefail
+          source scripts/apple-toolchain.sh
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          echo "TOOLCHAINS=${TOOLCHAINS:-}" >> "$GITHUB_ENV"
+      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: swift
+          build-mode: manual
+          threads: 2
+          db-location: ${{ runner.temp }}/bounded-codeql
+      - name: Compile the complete Apple package with bounded concurrency
+        run: |
+          set -euo pipefail
+          toolchain_args=()
+          if [[ -n "$TOOLCHAINS" ]]; then
+            toolchain_args=(-Xxcbuild "TOOLCHAINS=$TOOLCHAINS com.apple.dt.toolchain.XcodeDefault")
+          fi
+          xcrun swift build --build-system swiftbuild "${toolchain_args[@]}" --jobs 2 -Xswiftc -j2 --disable-sandbox
+      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: /language:swift
+          threads: 2
+          output: ${{ runner.temp }}/swift-sarif
+          upload: never
+          upload-database: false
+      - name: Check actual extraction and default query execution
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, zipfile
+
+          temp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          archives = list((temp/"bounded-codeql").rglob("src.zip"))
+          assert len(archives) == 1, archives
+          with zipfile.ZipFile(archives[0]) as archive:
+              archived = ["/" + path.lstrip("/") for path in archive.namelist() if path.endswith(".swift")]
+          targets = ["Sources/VaporApp","Sources/VaporMacCore","Sources/VaporCoreBindings","Sources/VaporML","Sources/VaporUI","Vendor/BonsaiEngine","Vendor/ClefFlash","Vendor/WhistleEngine"]
+          for target in targets:
+              sources = list(pathlib.Path(target).rglob("*.swift"))
+              present = [src for src in sources if any(name.endswith("/"+src.as_posix()) for name in archived)]
+              print(f"{target}: {len(present)}/{len(sources)} Swift sources extracted")
+              assert sources and len(present) == len(sources), sorted(set(sources) - set(present))
+          runs = [run for p in (temp/"swift-sarif").glob("*.sarif") for run in json.loads(p.read_text())["runs"]]
+          assert runs and all(run["tool"]["driver"]["name"]=="CodeQL" for run in runs)
+          queries = {rule["id"] for run in runs for tool in [run["tool"]["driver"], *run["tool"].get("extensions", [])] for rule in tool.get("rules", [])}
+          assert queries, "No CodeQL queries recorded in the output"
+          print(f"{len(queries)} rule descriptors in the local SARIF.")
+          PY
