@@ -7,7 +7,7 @@
 <h1 align="center">Vapor for Mac</h1>
 
 <p align="center">
-  Dispatch tasks to Claude Code and Codex from your menu bar, and monitor every subscription and session in one window.
+  Send work from your menu bar, open the session doing it, and answer an agent from your paired iPhone.
   <br />
   Free, signed, and notarized for Apple silicon (macOS 14+) under FSL-1.1-MIT.
   <br /><br />
@@ -18,6 +18,8 @@
   <a href="#menu-bar-dispatch-and-quotas">Menu bar</a>
   ·
   <a href="#session-browser-window">Session window</a>
+  ·
+  <a href="#missions">Missions</a>
   ·
   <a href="#vapor-suite">Suite</a>
   ·
@@ -94,6 +96,14 @@ Choose **Open Vapor** at the foot of the menu (`⌘O`, Option-click the menu bar
 - **Keyboard-driven session list**: ordered by *Needs you*, *Working*, and *Recent*. Move with `↑`/`↓` or `J`/`K`, press `↩` to focus the pane in Rex, and press `⌘K` to filter by title, prompt, project, or account.
 - **Session inspector and renaming**: inspect the active permission request, prompt, working directory, provider, and account on the right. Press `⌘R` to pin a custom session name (requires `vapor` 0.5+).
 - **Full-size composer (`⌘N`)** and **Settings (`⌘,`)**: draft longer prompts, manage accounts, inspect extensions and browser profiles, or copy a structured diagnostics snapshot.
+
+## Missions
+
+Open **Missions** in the Sessions toolbar, or choose **Make this a Mission** from a session. A Mission keeps the project brief, its goals, and the reason to return together. These controls require a Mission-enabled app and daemon.
+
+Choose **New Mission** for a standing responsibility, such as keeping a musician’s first synth exercise playable after a preset changes. **Discuss Mission** opens a conversation about the brief. Use **Discuss routing** to choose model preferences for writing, complex work, and routine tasks.
+
+The workspace shows the latest result and fuel balance. If the agent needs your ear, answer the specific Forum question from Mac or iPhone. The answer can wake the Mission when its allowance covers another pass. **Pause** holds future work while the active pass finishes. **End…** closes the Mission. [Try the illustrated example](https://vapor.town/app#missions) · [Read the Missions guide](https://vapor.town/docs/missions)
 
 ## System requirements
 
