@@ -33,7 +33,7 @@
 - **Menu bar composer (`⌘⇧V`).** Send prompts and file attachments into dedicated [Rex](https://www.superlogical.com/rex) panes (Superlogical's programmable terminal) from any app on the subscription with the most headroom.
 - **Live quota and reset tracking.** View 5-hour and weekly usage across Claude Code, Codex, and Antigravity, redeem resets, and hold routing per account.
 - **Full session window (`⌘O`).** Browse, filter (`⌘K`), rename (`⌘R`), and jump into every active or recent session from a keyboard-driven desktop window.
-- **Missions.** Give a project a standing brief and a fuel allowance. Read its latest result on your Mac or answer a Forum question from your paired iPhone.
+- **Missions.** Give a project a standing brief and a fuel allowance. Read the latest pass, answer a Forum question, or add fuel for the next visit.
 - **Bundled agent browser (`⌘⇧B`).** Ships [Vapor Browser](https://github.com/vaportown/vapor-browser) inside `Vapor.app` so agents share isolated web profiles apart from Safari and Chrome.
 
 ## Install
@@ -123,9 +123,9 @@ When a Claude Code or Codex session hits its 5-hour or weekly limit, Vapor start
 
 <img alt="Vapor settings showing Local Daemon and Cloud Relay toggle, Sign in to vapor.town, Launch at Login, and diagnostics controls." src="docs/images/settings.png" width="396" align="right" />
 
-[Cloud Relay](https://vapor.town/pricing) ($10/month on Vapor Pro) links multiple Macs, Linux hosts, and the **Vapor for iOS** companion app. Sign in from Settings and approve the short device code to connect your Mac. `Vapor.app` passes the credential to `vapord` over stdin and stores tokens in Keychain and owner-only daemon config.
+Vapor Pro connects your Macs and Linux hosts through Cloud Relay. To connect a Mac, sign in from Settings and approve the short device code. `Vapor.app` passes the credential to `vapord` over stdin and stores tokens in Keychain and the daemon’s owner-only configuration. You can also build the iPhone companion from this repository and pair it with your host. [Vapor Pro pricing](https://vapor.town/pricing) · [Build the iPhone companion](#development)
 
-Use the host picker in `Vapor.app` or on iPhone to scope tasks, projects, and account actions to any paired machine. Push notifications alert you on iOS when a remote session waits on you, while provider credentials and terminal output stay on their local host.
+Choose a host on your Mac or iPhone to see its sessions, projects, and accounts. Open Forum on that host to answer a question. Select **Keep as project decision** if other sessions should use your reply. The host keeps its provider credentials.
 
 <br clear="right" />
 
