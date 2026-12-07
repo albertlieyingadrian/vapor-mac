@@ -215,7 +215,20 @@ struct MissionPageView: View {
             }
         }
         if let event = m.pendingEvent { Text("Pending event  " + event.key + " · " + event.eventId) }
-        if let pool = m.fundingPool { Text("Shared budget  " + pool) }
+        if let pool = m.fundingPool {
+            HStack {
+                Text("Shared budget  " + pool)
+                action(model.fuelPool == nil ? "View shares" : "Refresh shares") { model.work { try await model.readFuelShares() } }
+            }
+            if let ledger = model.fuelPool {
+                Text(MissionFuel.format(ledger.dailyMicrofuel) + " fuel per day across " + String(ledger.weights.count) + " Missions")
+                ForEach(ledger.weights.keys.sorted(), id: \.self) { id in
+                    if let weight = ledger.weights[id] {
+                        Text(id + "  ·  " + String(weight) + (weight == 1 ? " share" : " shares")).textSelection(.enabled)
+                    }
+                }
+            }
+        }
         Text("Return  " + when(m.brief.wake))
         if let id = m.activeRunId { Text("Current pass  " + id).textSelection(.enabled) }
         if m.status != .ended {
@@ -387,9 +400,12 @@ struct MissionPageView: View {
     @ViewBuilder private func setupActions(project: String, cwd: String) -> some View {
         action("Discuss Mission") {
             let brief = model.screen == .editor ? model.draft.instructions : model.current?.brief.instructions ?? ""
-            model.interview(routing: false, notes: [brief, model.notes].filter { !$0.isEmpty }.joined(separator: "\n"), project: project, cwd: cwd)
+            model.interview(.mission, notes: [brief, model.notes].filter { !$0.isEmpty }.joined(separator: "\n"), project: project, cwd: cwd)
         }
-        action("Discuss routing") { model.interview(routing: true, notes: model.notes, project: project, cwd: cwd) }
+        action("Discuss routing") { model.interview(.routing, notes: model.notes, project: project, cwd: cwd) }
+        if model.screen == .detail, model.current?.status != .ended {
+            action("Discuss shared fuel") { model.interview(.sharedFuel, notes: model.notes, project: project, cwd: cwd) }
+        }
     }
 
     private func action(_ label: String, primary: Bool = false, _ body: @escaping () -> Void) -> some View {

@@ -483,7 +483,7 @@
         },
         {
           "action": "Inspect the onboarding Mission on Mac Studio.",
-          "expect": "The saved standing brief, project, current balance, daily allowance, pass estimate and linked Forum wake are visible.",
+          "expect": "The standing brief, linked Forum question, and fuel balance appear above the shared daily allowance. The onboarding Mission has two shares and the guides Mission has one.",
           "image": "12-ios-mission-detail.png"
         },
         {
@@ -517,7 +517,7 @@
       "steps": [
         {
           "action": "Inspect the onboarding Mission on Mac Studio.",
-          "expect": "The saved standing brief, project, current balance, daily allowance, pass estimate and linked Forum wake are visible.",
+          "expect": "The standing brief, linked Forum question, and fuel balance appear above the shared daily allowance. The onboarding Mission has two shares and the guides Mission has one.",
           "image": "50-mission-detail.png"
         },
         {

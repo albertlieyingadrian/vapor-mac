@@ -15,7 +15,7 @@ public struct MissionJourneyView: View {
         let client = VaporClient(mode: .local(.defaultLocal))
         let model = MissionWorkspaceModel(client: client, host: "studio")
         let payload = #"""
-        {"id":"onboarding","host":"studio","revision":7,"status":"active","balance_microfuel":65000000,"pending_wake":false,
+        {"id":"onboarding","host":"studio","revision":7,"status":"active","balance_microfuel":65000000,"pending_wake":false,"funding_pool":"release",
          "brief":{"title":"Keep onboarding clear","instructions":"Review the first five minutes for new users.","project":"app",
           "cwd":"/work/app","work_class":"taste","daily_microfuel":40000000,"capacity_microfuel":80000000,"estimate_microfuel":15000000,
           "wake":{"kind":"question","question_id":"q-23"}},"last_result":"Reviewed the welcome screen.","goals":[{"title":"Review sign-in","done":false}]}
@@ -28,7 +28,10 @@ public struct MissionJourneyView: View {
             model.loaded = true
             model.screen = .detail
             model.question = try JSONDecoder().decode(ForumQuestion.self, from: Data(question.utf8))
-            if scene == .recovery {
+            if scene == .detail {
+                let pool = #"{"id":"release","host":"studio","revision":3,"daily_microfuel":60000000,"weights":{"onboarding":2,"guides":1}}"#
+                model.fuelPool = try MissionWire.decode(MissionFuelPool.self, from: Data(pool.utf8))
+            } else {
                 model.pending = .init(missionId: mission.id, host: mission.host, expectedRevision: mission.revision, action: .init(.pause))
                 model.alert = "The host disconnected before confirming your change."
             }
@@ -43,7 +46,7 @@ public struct MissionJourneyView: View {
         }.padding(14).background(VaporTheme.panelBg).foregroundStyle(VaporTheme.ink).allowsHitTesting(false)
             .onAppear {
                 let consistent = model.current?.brief.wake.questionId == model.question?.id && model.question?.project == model.current?.brief.project
-                let valid = scene == .detail ? model.pending == nil : model.pending?.missionId == model.current?.id && model.pending?.expectedRevision == 7
+                let valid = scene == .detail ? model.pending == nil && model.fuelPool?.weights[model.current?.id ?? ""] == 2 : model.pending?.missionId == model.current?.id && model.pending?.expectedRevision == 7
                 report(consistent && valid)
             }
     }

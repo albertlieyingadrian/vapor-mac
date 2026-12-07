@@ -6,6 +6,7 @@ import VaporMacCore
 @Observable
 final class MissionWorkspaceModel {
     enum Screen { case list, detail, editor }
+    enum Interview { case mission, routing, sharedFuel }
     var screen = Screen.list
     var host: String?
     var rows: [VaporMission] = []
@@ -13,6 +14,7 @@ final class MissionWorkspaceModel {
     var passes: [MissionPass] = []
     var question: ForumQuestion?
     var historicQuestion: ForumQuestion?
+    var fuelPool: MissionFuelPool?
     var routing: MissionRoutePreferences?
     var preview: MissionRoutePreview?
     var interview: TaskRecord?
@@ -57,6 +59,7 @@ final class MissionWorkspaceModel {
         showingGrant = false
         interview = nil
         routing = nil
+        fuelPool = nil
         preview = nil
         question = nil
         historicQuestion = nil
@@ -68,7 +71,20 @@ final class MissionWorkspaceModel {
         } else if current?.nextWorkClass != mission.nextWorkClass || current?.brief.workClass != mission.brief.workClass {
             preview = nil
         }
+        if current?.fundingPool != mission.fundingPool { fuelPool = nil }
         current = mission
+    }
+
+    func readFuelShares() async throws {
+        fuelPool = nil
+        guard let host, let mission = current, let poolId = mission.fundingPool else { return }
+        let pool = try await client.missionFuelPool(host: host, id: poolId)
+        try Task.checkCancellation()
+        guard self.host == host, current?.id == mission.id, current?.fundingPool == poolId else { return }
+        guard pool.weights[mission.id] != nil else {
+            throw VaporClientError.httpError(statusCode: 409, message: "This Mission’s share changed on its host.")
+        }
+        fuelPool = pool
     }
 
     func stop() {
@@ -210,19 +226,26 @@ final class MissionWorkspaceModel {
         }
     }
 
-    func interview(routing: Bool, notes: String, project: String, cwd: String) {
+    func interview(_ topic: Interview, notes: String, project: String, cwd: String) {
         guard let host else { return }
         let purpose: String
-        if routing {
+        switch topic {
+        case .routing:
             purpose = "Help me choose my Vapor routing preferences on this host. Run vapor routing show. Interview me about taste, complex and routine work. Preview eligible models with vapor routing preview. After I accept the family order, save with vapor routing set --json-stdin."
-        } else if let current {
-            purpose = "Help me revise Vapor Mission \(current.id). Inspect its current brief. Ask me about scope, fuel and when to return. Show the new terms and use vapor mission edit only after I agree."
-        } else {
-            purpose = "Help me create a Vapor Mission here. Ask about the standing responsibility, scope, fuel and when to return. Show the proposed brief and use vapor mission create only after I agree."
+        case .sharedFuel:
+            guard let mission = current, mission.brief.project == project, mission.brief.cwd == cwd else { return }
+            purpose = "Help me share a daily fuel allowance with Vapor Mission \(mission.id) on this host. Read this Mission and the participating Missions with vapor mission show. Inspect their current pools with vapor mission pool. Ask which Missions to include, their weights, and the total daily fuel. Show every affected Mission, including any that would leave the pool. Wait for me to approve, then use vapor mission share with the latest pool revision. If it changed, review the new allocation with me."
+        case .mission:
+            if let current {
+                purpose = "Help me revise Vapor Mission \(current.id). Inspect its current brief. Ask me about scope, fuel, and when to return. Show the new terms and use vapor mission edit only after I agree."
+            } else {
+                purpose = "Help me create a Vapor Mission here. Ask about the standing responsibility, scope, fuel, and when to return. Show the proposed brief and use vapor mission create only after I agree."
+            }
         }
         let text = notes.trimmingCharacters(in: .whitespacesAndNewlines)
         let prompt = text.isEmpty ? purpose : purpose + "\n\nMy starting brief:\n" + text
         work {
+            self.interview = nil
             let response = try await self.client.dispatchTask(.init(prompt: prompt, project: project, cwd: cwd, hostId: host))
             try Task.checkCancellation()
             guard (response.task.hostId == host || (response.task.hostId == nil && !self.client.mode.isCloudRelay)),

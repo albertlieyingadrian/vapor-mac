@@ -19,16 +19,43 @@ private final class MissionTestProtocol: URLProtocol, @unchecked Sendable {
         func seenLimits() -> [Int] { lock.withLock { requests.map(\.0) } }
         func seenCursors() -> [String?] { lock.withLock { requests.map(\.1) } }
 
-        func reset() { lock.withLock { writes = []; revision = 2; grants = 0; pageLimit = nil; requests = [] } }
+        func reset() { lock.withLock { writes = []; revision = 2; grants = 0; pageLimit = nil; requests = []; reportedHost = "studio" } }
         func evidence() -> ([Data], Int) { lock.withLock { (writes, grants) } }
+
+        private var reportedHost = "studio"
+
+        func report(host: String) { lock.withLock { reportedHost = host } }
+
+        private func payload(_ request: URLRequest) throws -> Data {
+            if let data = request.httpBody { return data }
+            guard let stream = request.httpBodyStream else { throw URLError(.badURL) }
+            stream.open()
+            defer { stream.close() }
+            var bytes = [UInt8](repeating: 0, count: 4096)
+            var data = Data()
+            while true {
+                let count = stream.read(&bytes, maxLength: bytes.count)
+                guard count >= 0 else { throw URLError(.networkConnectionLost) }
+                if count == 0 { return data }
+                data.append(contentsOf: bytes.prefix(count))
+            }
+        }
 
         func respond(_ request: URLRequest) throws -> (Int, Data) {
             try lock.withLock {
-                guard let url = request.url, URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains(
+                guard let url = request.url else { throw VaporClientError.invalidURL }
+                if url.lastPathComponent == "dispatch" {
+                    let input = try JSONDecoder().decode(DispatchRequest.self, from: payload(request))
+                    guard input.hostId == "studio", let project = input.project, let cwd = input.cwd else { throw VaporClientError.invalidURL }
+                    let task = TaskRecord(id: "talk", prompt: input.prompt, title: "Shared fuel", provider: .codex, cwd: cwd,
+                                          project: project, rexSession: "app", state: .working, headline: "", createdAtSecs: 1, updatedAtSecs: 2, hostId: reportedHost)
+                    return (200, try JSONEncoder().encode(DispatchResponse(task: task)))
+                }
+                guard URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains(
                     URLQueryItem(name: "host_id", value: "studio")) == true else { throw VaporClientError.invalidURL }
                 func row() -> [String: Any] {
                     ["id":"welcome", "host":"studio", "revision":revision, "status":"active",
-                     "balance_microfuel": 100 + 10 * grants, "pending_wake":false, "goals":[],
+                     "funding_pool":"studio-days", "balance_microfuel": 100 + 10 * grants, "pending_wake":false, "goals":[],
                      "brief":["title":"Review onboarding", "project":"app", "cwd":"/work/app", "instructions":"Check the welcome screen.",
                               "work_class":"taste", "daily_microfuel":10, "estimate_microfuel":10, "capacity_microfuel":150, "wake":["kind":"manual"]]]
                 }
@@ -50,6 +77,7 @@ private final class MissionTestProtocol: URLProtocol, @unchecked Sendable {
                 }
                 let result: Any
                 switch url.lastPathComponent {
+                case "studio-days": result = ["host":reportedHost, "id":"studio-days", "revision":3, "daily_microfuel":90_000_000, "weights":["welcome":2, "config_dir":1]]
                 case "missions": result = ["host":"studio", "missions":[row()]]
                 case "welcome": result = row()
                 case "docs":
@@ -62,21 +90,7 @@ private final class MissionTestProtocol: URLProtocol, @unchecked Sendable {
                     result = other
                 case "passes": result = ["host":"studio", "passes":[]]
                 case "commands":
-                    let body: Data
-                    if let data = request.httpBody { body = data }
-                    else if let stream = request.httpBodyStream {
-                        stream.open()
-                        defer { stream.close() }
-                        var bytes = [UInt8](repeating: 0, count: 4096)
-                        var data = Data()
-                        while true {
-                            let count = stream.read(&bytes, maxLength: bytes.count)
-                            guard count >= 0 else { throw URLError(.networkConnectionLost) }
-                            if count == 0 { break }
-                            data.append(contentsOf: bytes.prefix(count))
-                        }
-                        body = data
-                    } else { throw URLError(.badURL) }
+                    let body = try payload(request)
                     let input = try JSONSerialization.jsonObject(with: body) as? [String: Any]
                     guard input?["expected_revision"] as? Int == 2, input?["mission_id"] as? String == "welcome",
                           (input?["action"] as? [String:Any])?["kind"] as? String == "grant" else { throw URLError(.badURL) }
@@ -245,6 +259,38 @@ final class MissionRecoveryTests: XCTestCase {
         try await journal.reserve(next, mode: client.mode)
         let recovered = try await journal.pending(client.mode, host: "studio")
         XCTAssertEqual(recovered, next)
+    }
+
+    func testSharedFuelReadAndInterviewStayOnSelectedHost() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MissionTestProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let fixture = MissionTestProtocol.host
+        fixture.reset()
+        let client = VaporClient(mode: .cloudRelay(baseURL: .init(string: "https://relay.example")!, token: "preview"), session: session)
+        let model = MissionWorkspaceModel(client: client, host: "studio")
+        try await model.open("welcome")
+        try await model.readFuelShares()
+        XCTAssertEqual(model.fuelPool?.dailyMicrofuel, 90_000_000)
+        XCTAssertEqual(model.fuelPool?.weights, ["welcome": 2, "config_dir": 1])
+        model.interview(.sharedFuel, notes: "Preserve the guides", project: "app", cwd: "/work/app")
+        try await finish(model)
+        XCTAssertEqual(model.interview?.hostId, "studio")
+        XCTAssertTrue(model.interview?.prompt.contains("welcome") == true)
+        XCTAssertTrue(model.interview?.prompt.contains("vapor mission share") == true)
+        fixture.report(host: "other")
+        do { try await model.readFuelShares(); XCTFail("Displayed another host’s pool") }
+        catch VaporClientError.invalidResponse {}
+        XCTAssertNil(model.fuelPool)
+        model.interview(.sharedFuel, notes: "", project: "app", cwd: "/work/app")
+        try await finish(model)
+        XCTAssertNil(model.interview)
+        XCTAssertNotNil(model.alert)
+        fixture.report(host: "studio")
+        try await model.readFuelShares()
+        XCTAssertEqual(model.fuelPool?.revision, 3)
+        XCTAssertTrue(fixture.evidence().0.isEmpty)
     }
 
     func testEditingPreservesSpareCapacityScopeAndSourceSession() throws {

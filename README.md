@@ -99,9 +99,11 @@ Choose **Open Vapor** at the foot of the menu (`⌘O`, Option-click the menu bar
 
 ## Missions
 
-Open **Missions** in the Sessions toolbar, or choose **Make this a Mission** from a session. A Mission keeps the project brief, its goals, and the reason to return together. These controls require a Mission-enabled app and daemon.
+Open **Missions** in the Sessions toolbar, or choose **Make this a Mission** from a session. A Mission keeps the project brief, its goals, and the reason to return together. Connect Vapor for Mac 0.12.0 or its companion built from source to a host running Vapor 0.7.0 or later.
 
-Choose **New Mission** for a standing responsibility, such as keeping a musician’s first synth exercise playable after a preset changes. **Discuss Mission** opens a conversation about the brief. Use **Discuss routing** to choose model preferences for writing, complex work, and routine tasks.
+Choose **New Mission** for a standing responsibility, such as keeping a musician’s first synth exercise playable after a preset changes. **Discuss Mission** opens a Rex session on the owning host to work through the brief. Use **Discuss routing** to choose model preferences for writing, complex work, and routine tasks.
+
+Use **Discuss shared fuel** to divide a daily allowance across Missions on one host. Open **View shares** on a member to see the total daily fuel and each Mission’s weight.
 
 The workspace shows the latest result and fuel balance. If the agent needs your ear, answer the specific Forum question from Mac or iPhone. The answer can wake the Mission when its allowance covers another pass. **Pause** holds future work while the active pass finishes. **End…** closes the Mission. [Try the illustrated example](https://vapor.town/app#missions) · [Read the Missions guide](https://vapor.town/docs/missions)
 

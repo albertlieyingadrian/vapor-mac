@@ -89,6 +89,14 @@ public enum MissionFuel {
     }
 }
 
+public struct MissionFuelPool: Decodable, Equatable, Sendable {
+    public let id: String
+    public let host: String
+    public let revision: UInt64
+    public let dailyMicrofuel: Int64
+    public let weights: [String: UInt32]
+}
+
 public struct MissionGoal: Codable, Equatable, Sendable {
     public let title: String
     public let done: Bool
@@ -341,6 +349,16 @@ extension VaporClient {
             throw VaporClientError.invalidResponse
         }
         return result
+    }
+
+    public func missionFuelPool(host: String, id: String) async throws -> MissionFuelPool {
+        guard MissionWire.accepts(id: id) else { throw VaporClientError.invalidURL }
+        let data = try await missionData("/v1/fuel-pools/\(id)", host: host)
+        let pool = try MissionWire.decode(MissionFuelPool.self, from: data)
+        guard pool.id == id, pool.host == host, pool.revision > 0, pool.dailyMicrofuel >= 0,
+              pool.weights.count <= 128, pool.weights.allSatisfy({ MissionWire.accepts(id: $0.key) && $0.value > 0 })
+        else { throw VaporClientError.invalidResponse }
+        return pool
     }
 
     public func missionPasses(host: String, mission: String, after: String? = nil) async throws -> MissionPassPage {
