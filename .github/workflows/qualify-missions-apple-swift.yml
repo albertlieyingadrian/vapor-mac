@@ -10,7 +10,7 @@ permissions:
 jobs:
   swift:
     name: Trace and analyze the iPhone device app
-    runs-on: macos-26 # cost-lint: native-surface
+    runs-on: macos-26-intel # cost-lint: native-surface
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -19,11 +19,18 @@ jobs:
       - name: Check the Apple SDKs, toolchains and available disk
         run: |
           set -euo pipefail
-          test "$(uname -m)" = arm64
+          test "$(uname -m)" = x86_64
+          sysctl hw.memsize hw.ncpu
           source scripts/apple-toolchain.sh
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
           echo "TOOLCHAINS=${TOOLCHAINS:-}" >> "$GITHUB_ENV"
           xcrun xcodebuild -showComponent MetalToolchain -json > "$RUNNER_TEMP/vapor-metal-component.json"
+          metal_lib="$(xcrun --sdk macosx --find metallib)"
+          metal_bin="$(dirname "$metal_lib")"
+          for tool in metal metallib metal-validate metal-vtool; do
+            test -x "$metal_bin/$tool"
+          done
+          echo "VAPOR_CODEQL_METAL_BIN=$metal_bin" >> "$GITHUB_ENV"
           xcodebuild -version
           xcrun swift --version
           xcrun --sdk macosx --show-sdk-version
@@ -47,15 +54,31 @@ jobs:
           # real Metal compiler while the device build is instrumented.
           registry="$(python3 -c 'import json,sys; c=json.load(sys.stdin); assert c["toolchainIdentifier"] == sys.argv[1]; print(c["toolchainSearchPath"])' "$TOOLCHAINS" < "$RUNNER_TEMP/vapor-metal-component.json")"
           test -d "$registry"
-          EXTERNAL_TOOLCHAINS_DIR="$registry" xcodebuild -onlyUsePackageVersionsFromResolvedFile -quiet -jobs 2 -project VaporIOS.xcodeproj \
+          # Sample only aggregate CPU, memory and storage. Keep full build output
+          # locally and report the latest named phase without printing arguments.
+          build_log="$RUNNER_TEMP/iphone-build.log"
+          touch "$build_log"
+          (
+            while sleep 120; do
+              date -u
+              sysctl vm.swapusage
+              df -h "$RUNNER_TEMP"
+              ps -A -o rss= -o pcpu= -o comm= | sort -nr | head -5 || true
+              awk '/^(CompileC|CompileMetalFile|MetalLink|SwiftDriver|SwiftCompile|SwiftEmitModule|Ld) / {phase=$1; count++} END {print "Build phases observed:", count+0, "Latest:", phase}' "$build_log"
+            done
+          ) &
+          monitor=$!
+          trap 'kill "$monitor" 2>/dev/null || true' EXIT
+          EXTERNAL_TOOLCHAINS_DIR="$registry" xcodebuild -onlyUsePackageVersionsFromResolvedFile -jobs 2 -project VaporIOS.xcodeproj \
             -scheme VaporIOS -configuration Debug -destination 'generic/platform=iOS' \
             -derivedDataPath "$RUNNER_TEMP/ios-build" ARCHS=arm64 CODE_SIGNING_ALLOWED=NO \
             SWIFT_ENABLE_EXPLICIT_MODULES=NO CLANG_ENABLE_EXPLICIT_MODULES=NO \
-            "TOOLCHAINS=$TOOLCHAINS \$(inherited)" "OTHER_SWIFT_FLAGS=\$(inherited) -j2" build
+            "TOOLCHAINS=$TOOLCHAINS \$(inherited)" "OTHER_SWIFT_FLAGS=\$(inherited) -j2" build > "$build_log" 2>&1 || {
+              tail -70 "$build_log" >&2
+              exit 1
+            }
           app="$RUNNER_TEMP/ios-build/Build/Products/Debug-iphoneos/Vapor.app"
-          test "$(xcrun lipo -archs "$app/Vapor")" = arm64
-          xcrun vtool -show-build "$app/Vapor" | grep -Eq 'platform +IOS$'
-          test -s "$app/mlx-swift_Cmlx.bundle/default.metallib"
+          bash ../scripts/check-codeql-apple-product.sh "$app/Vapor" IOS "$app/mlx-swift_Cmlx.bundle/default.metallib"
           df -h .
       - name: Run the default Swift query suite
         uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
