@@ -31,6 +31,7 @@ cat > probe.metal <<'METAL'
 #include <metal_stdlib>
 kernel void probe(device uint *r [[buffer(0)]], uint index [[thread_position_in_grid]]) { r[index] = index; }
 METAL
-xcrun --sdk macosx metal -c probe.metal -o probe.air
-xcrun --sdk macosx metallib probe.air -o probe.metallib
+sdk_path="$(xcrun --sdk macosx --show-sdk-path)"
+"$VAPOR_CODEQL_METAL_BIN/metal" -target air64-apple-macos14.0 -isysroot "$sdk_path" -c probe.metal -o probe.air
+"$VAPOR_CODEQL_METAL_BIN/metallib" probe.air -o probe.metallib
 bash "$GITHUB_WORKSPACE/scripts/check-codeql-apple-product.sh" "$products/Probe" MACOS "$root/probe.metallib"
