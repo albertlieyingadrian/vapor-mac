@@ -102,10 +102,9 @@ final class MissionWorkspaceModel {
             do { try await operation() }
             catch where Task.isCancelled {}
             catch VaporClientError.httpError(404, _) {
-                self.alert = self.screen == .list ? "Missions are unavailable on this host. Check its Vapor version and reconnect." : "This record is unavailable on the selected host. Refresh to check again."
+                self.alert = self.screen == .list ? "Missions need Vapor 0.7.0 or later on the selected host. Check its version and reconnect." : "This record is unavailable on the selected host. Refresh to check again."
             }
             catch VaporClientError.httpError(409, let message) {
-                self.pending = nil
                 self.alert = message + " Reload the Mission before making another change."
             }
             catch { self.alert = error.localizedDescription }
@@ -194,7 +193,15 @@ final class MissionWorkspaceModel {
     func retry() {
         guard let pending, pending.host == host else { return }
         work {
-            try await self.journal.reserve(pending, mode: self.client.mode)
+            do {
+                try await self.journal.reserve(pending, mode: self.client.mode)
+            } catch VaporClientError.httpError(409, _) {
+                let saved = try await self.journal.pending(self.client.mode, host: pending.host)
+                try Task.checkCancellation()
+                self.pending = saved
+                self.alert = saved == nil ? "The earlier change finished. Reload the Mission before making another change." : "An earlier change awaits confirmation. Retry it before making another change."
+                return
+            }
             try Task.checkCancellation()
             let record: VaporMission
             do {
