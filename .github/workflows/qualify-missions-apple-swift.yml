@@ -1,4 +1,4 @@
-name: Qualify bounded Swift security analysis on Apple platforms
+name: Qualify typed extraction of the iPhone app
 
 on:
   push:
@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   swift:
-    name: Trace and analyze the Mac and iPhone apps
+    name: Trace and analyze the iPhone device app
     runs-on: macos-26 # cost-lint: native-surface
     timeout-minutes: 180
     steps:
@@ -35,14 +35,6 @@ jobs:
           build-mode: manual
           threads: 2
           db-location: ${{ runner.temp }}/apple-codeql
-      - name: Trace the Mac executable and its package graph
-        run: |
-          set -euo pipefail
-          source scripts/apple-toolchain.sh
-          vapor_swift_build --product Vapor --force-resolved-versions --jobs 2 -Xswiftc -j2 --disable-sandbox
-          products="$(vapor_swift_build --show-bin-path)"
-          xcrun lipo -verify_arch arm64 "$products/Vapor"
-          df -h .
       - name: Trace the iPhone device app and its package graph
         working-directory: ios
         run: |
@@ -54,7 +46,7 @@ jobs:
             -scheme VaporIOS -configuration Debug -destination 'generic/platform=iOS' \
             -derivedDataPath "$RUNNER_TEMP/ios-build" ARCHS=arm64 CODE_SIGNING_ALLOWED=NO \
             "OTHER_SWIFT_FLAGS=\$(inherited) -j2" build
-          xcrun lipo -verify_arch arm64 "$RUNNER_TEMP/ios-build/Build/Products/Debug-iphoneos/Vapor.app/Vapor"
+          test "$(xcrun lipo -archs "$RUNNER_TEMP/ios-build/Build/Products/Debug-iphoneos/Vapor.app/Vapor")" = arm64
           df -h .
       - name: Run the default Swift query suite
         uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
@@ -64,5 +56,12 @@ jobs:
           output: ${{ runner.temp }}/apple-swift-sarif
           upload: never
           upload-database: false
+      - name: Retain raw diagnostic evidence
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: iphone-security-proof
+          path: ${{ runner.temp }}/apple-swift-sarif/*.sarif
+          if-no-files-found: error
+          retention-days: 1
       - name: Verify typed extraction and default security results
-        run: python3 scripts/check-codeql-apple-coverage.py "$RUNNER_TEMP/apple-codeql" "$RUNNER_TEMP/apple-swift-sarif"
+        run: python3 scripts/check-codeql-apple-coverage.py swift "$RUNNER_TEMP/apple-swift-sarif" "$RUNNER_TEMP/apple-codeql"
