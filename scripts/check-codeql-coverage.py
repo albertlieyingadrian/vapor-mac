@@ -42,29 +42,32 @@ def read_results(language, sarif, root):
     return run
 
 
-def compiled_package_sources(root, builds):
+def compiled_package_sources(root, build):
+    files = set()
+    for file_list in (build / 'Build/Intermediates.noindex').rglob('*.SwiftFileList'):
+        for line in file_list.read_text().splitlines():
+            if line:
+                [argument] = shlex.split(line)
+                files.add(Path(argument))
+    return locked_package_inputs(root, files, build)
+
+
+def locked_package_inputs(root, files, build):
     pins = {pin['identity']: pin['state']['revision'] for pin in json.loads((root / 'Package.resolved').read_text())['pins']}
     checkouts = root / '.build/checkouts'
     packages = {}
     sources = set()
-    for build in builds:
-        inputs = set()
-        for file_list in (build / 'Build/Intermediates.noindex').rglob('*.SwiftFileList'):
-            for line in file_list.read_text().splitlines():
-                if not line:
-                    continue
-                [argument] = shlex.split(line)
-                path = Path(argument).resolve()
-                if 'checkouts' not in path.parts or path.suffix != '.swift':
-                    continue
-                if not path.is_relative_to(checkouts):
-                    raise ValueError(f'Compiled dependency outside the scanned checkout: {path}')
-                package = path.relative_to(checkouts).parts[0]
-                packages.setdefault(package, set()).add(path.relative_to(checkouts / package).as_posix())
-                inputs.add(path.relative_to(root).as_posix())
-        if not inputs:
-            raise ValueError(f'No compiled package Swift inputs in {build}')
-        sources.update(inputs)
+    for file in files:
+        path = file.resolve()
+        if 'checkouts' not in path.parts or path.suffix != '.swift':
+            continue
+        if not path.is_relative_to(checkouts):
+            raise ValueError(f'Compiled dependency outside the scanned checkout: {path}')
+        package = path.relative_to(checkouts).parts[0]
+        packages.setdefault(package, set()).add(path.relative_to(checkouts / package).as_posix())
+        sources.add(path.relative_to(root).as_posix())
+    if not sources:
+        raise ValueError(f'No compiled package Swift inputs in {build}')
     for package, files in sorted(packages.items()):
         checkout = checkouts / package
         revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=checkout, text=True).strip()
@@ -77,12 +80,32 @@ def compiled_package_sources(root, builds):
     return sources
 
 
-def verify_swift(run, database, root, packages=()):
+def swiftpm_package_sources(root, build):
+    # SwiftPM also plans test products. A module's output exists only when
+    # this invocation actually built it in the clean compatibility directory.
+    build = build.resolve()
+    commands = json.loads((build / 'description.json').read_text())['swiftCommands']
+    inputs = set()
+    for command in commands.values():
+        module = Path(command['moduleOutputPath']).resolve()
+        if not module.is_relative_to(build):
+            raise ValueError(f'SwiftPM module outside the compiled graph: {module}')
+        if not module.is_file():
+            continue
+        args = command['otherArguments']
+        if '-target' not in args or not args[args.index('-target') + 1].startswith('x86_64-apple-macos'):
+            raise ValueError(f'SwiftPM compiled an unexpected target: {command["moduleName"]}')
+        inputs.update(Path(path) for path in command['sources'])
+    return locked_package_inputs(root, inputs, build)
+
+
+def verify_swift(run, database, root, platform, packages=()):
     tracked = subprocess.check_output(['git', 'ls-files', '-z', 'Sources', 'Vendor'], cwd=root).decode().split('\0')
     expected = {name for name in tracked if name.endswith('.swift')}
-    for product in ('VaporApp', 'VaporIOS'):
-        if not any(name.startswith(f'Sources/{product}/') for name in expected):
-            raise ValueError(f'No tracked Swift sources for {product}')
+    product, other = {'macos': ('VaporApp', 'VaporIOS'), 'iphoneos': ('VaporIOS', 'VaporApp')}[platform]
+    expected = {name for name in expected if not name.startswith(f'Sources/{other}/')}
+    if not any(name.startswith(f'Sources/{product}/') for name in expected):
+        raise ValueError(f'No tracked Swift sources for {product}')
     expected.update(packages)
 
     [archive_path] = database.rglob('src.zip')
@@ -130,11 +153,18 @@ if __name__ == '__main__':
     parser.add_argument('language', choices=['python', 'swift'])
     parser.add_argument('sarif', type=Path)
     parser.add_argument('database', type=Path, nargs='?')
-    parser.add_argument('--package-builds', type=Path, nargs=2, metavar=('MAC_BUILD', 'IPHONE_BUILD'))
+    parser.add_argument('--platform', choices=['macos', 'iphoneos'])
+    builds = parser.add_mutually_exclusive_group()
+    builds.add_argument('--swiftpm-build', type=Path, metavar='X86_SWIFTPM_BUILD')
+    builds.add_argument('--package-build', type=Path)
     args = parser.parse_args()
     root = Path.cwd().resolve()
     run = read_results(args.language, args.sarif, root)
     if args.language == 'swift':
-        if args.database is None or not args.package_builds:
-            parser.error('Swift verification requires its traced database and both native package builds')
-        verify_swift(run, args.database, root, compiled_package_sources(root, args.package_builds))
+        if args.database is None or not (args.package_build or args.swiftpm_build):
+            parser.error('Swift verification requires its traced database and build graph')
+        if args.platform is None or (args.swiftpm_build and args.platform != 'macos'):
+            parser.error('Select the platform for this Swift database (macos for the Intel package)')
+        packages = (swiftpm_package_sources(root, args.swiftpm_build) if args.swiftpm_build
+                    else compiled_package_sources(root, args.package_build))
+        verify_swift(run, args.database, root, args.platform, packages)
