@@ -8,7 +8,7 @@ jobs:
   probe:
     name: Link and inspect a traced Mac Swift package
     runs-on: macos-26 # cost-lint: native-surface
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -30,14 +30,45 @@ jobs:
             fi
           done
           echo "VAPOR_CODEQL_METAL_BIN=$metal_bin" >> "$GITHUB_ENV"
+          xcrun xcodebuild -showComponent MetalToolchain -json > "$RUNNER_TEMP/metal-component.json"
           xcrun swift --version
           uname -m
+      - name: Resolve the package manifest with the native Apple build service
+        working-directory: qualification/mac-package
+        run: |
+          xcodebuild -scheme Probe -destination 'generic/platform=macOS' -derivedDataPath "$RUNNER_TEMP/probe-build" -resolvePackageDependencies
       - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           languages: swift
           build-mode: manual
           threads: 2
-      - name: Check genuine Apple products and failure recovery under the tracer
-        run: bash scripts/test-codeql-apple-product.sh
-      - name: Validate the explicitly targeted SwiftBuild executable
+          db-location: ${{ runner.temp }}/probe-codeql
+      - name: Link and trace the Mac package with the Xcode scheme
         run: bash scripts/qualify-mac-traced-arch.sh
+      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: /language:swift
+          threads: 2
+          output: ${{ runner.temp }}/swift-results
+          upload: never
+          upload-database: false
+      - name: Verify real typed extraction, source bytes and compiler diagnostics
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, zipfile
+          source = 'qualification/mac-package/Sources/Probe/main.swift'
+          temp = pathlib.Path(os.environ['RUNNER_TEMP'])
+          [sarif] = (temp/'swift-results').glob('*.sarif')
+          [run] = json.loads(sarif.read_text())['runs']
+          assert all(i['executionSuccessful'] for i in run['invocations'])
+          notes = [n for i in run['invocations'] for n in i.get('toolExecutionNotifications', [])]
+          errors = [n for n in notes if n.get('descriptor', {}).get('id') == 'swift/diagnostics/extraction-errors']
+          assert not errors, f'{len(errors)} extraction errors: {errors[:3]}'
+          paths = [l['physicalLocation']['artifactLocation']['uri'] for n in notes if n.get('descriptor', {}).get('id')=='swift/diagnostics/successfully-extracted-files' for l in n.get('locations', [])]
+          assert any(p.endswith(source) for p in paths), paths
+          with zipfile.ZipFile(temp/'probe-codeql/swift/src.zip') as archive:
+              [entry]=[p for p in archive.namelist() if p.endswith('/'+source)]; assert archive.read(entry)==pathlib.Path(source).read_bytes()
+          rules = {r['id'] for t in [run['tool']['driver'], *run['tool'].get('extensions', [])] for r in t.get('rules', [])}
+          assert len(rules)>=27
+          print(f'{len(rules)} query rules, zero extraction errors and byte-identical typed Mac source')
+          PY
