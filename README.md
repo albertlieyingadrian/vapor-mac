@@ -102,7 +102,7 @@ Open **Missions** in the Sessions toolbar, or choose **Make this a Mission** fro
 
 Choose **New Mission** for a standing responsibility, such as keeping a musician’s first synth exercise playable after a preset changes. **Discuss Mission** opens a Rex session on the owning host to work through the brief. Use **Discuss routing** to choose model preferences for writing, complex work, and routine tasks.
 
-Use **Discuss shared fuel** to divide a daily allowance across Missions on one host. Open **View shares** on a member to see the total daily fuel and each Mission’s weight.
+Use **Discuss shared fuel** to divide a daily allowance across Missions on one host. Open **View shares** on a member to see the total daily fuel and each Mission’s weight. To read those shares from a paired device, update the owning host to Vapor 0.7.2 or later. On Vapor 0.7.0 and 0.7.1, you can inspect and adjust the pool directly on the host with `vapor mission pool` and `vapor mission share`.
 
 The workspace shows the latest result and fuel balance. If the agent needs your ear, answer the specific Forum question from Mac or iPhone. The answer can wake the Mission when its allowance covers another pass. **Pause** holds future work while the active pass finishes. **End…** closes the Mission. [Try the illustrated example](https://vapor.town/app#missions) · [Read the Missions guide](https://vapor.town/docs/missions)
 

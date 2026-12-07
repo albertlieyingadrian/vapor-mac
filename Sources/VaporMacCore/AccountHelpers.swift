@@ -283,13 +283,19 @@ public enum AccountDisplayFormatter {
 
 /// Fixed-path local `vapord` discovery and macOS App Translocation / DMG mount detection.
 public enum LocalDaemonDiscovery {
-    /// The `vapor`/`vapord` release this app is built against. Its tag is immutable, so the
+    /// The `vapor`/`vapord` release this app installs. Its tag is immutable, so the
     /// installer script and the checksummed archive it fetches can't change under users.
     public static let pinnedRelease = "v0.7.0"
     public static let installCommand = "curl -fsSL https://raw.githubusercontent.com/vaportown/vapor/\(pinnedRelease)/scripts/install.sh | VAPOR_VERSION=\(pinnedRelease) sh"
 
     public static func needsAccountDiscoveryUpdate(_ version: String?) -> Bool {
         meetsMinimum(version, String(pinnedRelease.dropFirst())) == false
+    }
+
+    public static func updateMessage(for version: String?) -> String? {
+        guard needsAccountDiscoveryUpdate(version) else { return nil }
+        let feature = meetsMinimum(version, "0.7.0") == true ? "view shared fuel from a paired device" : "run Missions on this Mac"
+        return "Update to vapord \(pinnedRelease) to \(feature). Restart vapord after active sessions finish."
     }
 
     public static func supportsAccountDiscovery(_ version: String?) -> Bool? {

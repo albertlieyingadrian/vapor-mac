@@ -12,6 +12,8 @@ private final class MissionTestProtocol: URLProtocol, @unchecked Sendable {
         private var pageLimit: Int?
         private var explicitCursor = true
         private var requests: [(Int, String?)] = []
+        private var poolNeedsUpdate = false
+        static let poolUpdateMessage = "Remote fuel pools require a stable Vapor host 0.7.2 or later. Update the selected host or run vapor mission pool and vapor mission share directly on it."
 
         func paging(maximum: Int, explicit: Bool) {
             lock.withLock { pageLimit = maximum; explicitCursor = explicit; requests = [] }
@@ -19,12 +21,13 @@ private final class MissionTestProtocol: URLProtocol, @unchecked Sendable {
         func seenLimits() -> [Int] { lock.withLock { requests.map(\.0) } }
         func seenCursors() -> [String?] { lock.withLock { requests.map(\.1) } }
 
-        func reset() { lock.withLock { writes = []; revision = 2; grants = 0; pageLimit = nil; requests = []; reportedHost = "studio" } }
+        func reset() { lock.withLock { writes = []; revision = 2; grants = 0; pageLimit = nil; requests = []; reportedHost = "studio"; poolNeedsUpdate = false } }
         func evidence() -> ([Data], Int) { lock.withLock { (writes, grants) } }
 
         private var reportedHost = "studio"
 
         func report(host: String) { lock.withLock { reportedHost = host } }
+        func requirePoolUpdate(_ required: Bool) { lock.withLock { poolNeedsUpdate = required } }
 
         private func payload(_ request: URLRequest) throws -> Data {
             if let data = request.httpBody { return data }
@@ -77,7 +80,13 @@ private final class MissionTestProtocol: URLProtocol, @unchecked Sendable {
                 }
                 let result: Any
                 switch url.lastPathComponent {
-                case "studio-days": result = ["host":reportedHost, "id":"studio-days", "revision":3, "daily_microfuel":90_000_000, "weights":["welcome":2, "config_dir":1]]
+                case "studio-days":
+                    if poolNeedsUpdate {
+                        let error = ["error": ["code": "HOST_UPDATE_REQUIRED", "message": Self.poolUpdateMessage]]
+                        return (409, try JSONSerialization.data(withJSONObject: error))
+                    }
+                    result = ["host":reportedHost, "id":"studio-days", "revision":3, "daily_microfuel":90_000_000,
+                              "weights":["welcome":2, "config_dir":1, "transcript_path":3]]
                 case "missions": result = ["host":"studio", "missions":[row()]]
                 case "welcome": result = row()
                 case "docs":
@@ -100,7 +109,7 @@ private final class MissionTestProtocol: URLProtocol, @unchecked Sendable {
                         revision += 1
                         throw URLError(.networkConnectionLost)
                     }
-                    guard writes.first == body else { return (409, Data()) }
+                    guard writes.first == body else { return (409, Data(#"{"error":"Mission revision changed."}"#.utf8)) }
                     writes.append(body)
                     result = row()
                 default: return (404, Data())
@@ -162,6 +171,13 @@ final class MissionRecoveryTests: XCTestCase {
         XCTAssertNil(second.alert)
         XCTAssertEqual(second.current?.revision, 3)
         XCTAssertEqual(second.current?.balanceMicrofuel, 110)
+        let stale = MissionWorkspaceModel(client: client, host: "studio", journal: journal)
+        stale.pending = .init(missionId: "welcome", host: "studio", expectedRevision: 2, action: .init(.grant, microfuel: 10))
+        stale.retry()
+        try await finish(stale)
+        XCTAssertNil(stale.pending)
+        XCTAssertEqual(stale.alert, "Mission revision changed. Reload the Mission before making another change.")
+        XCTAssertEqual(MissionTestProtocol.host.evidence().1, 1)
     }
 
     func testShortModernAndLegacyPagesRetryAtTheSameCursor() async throws {
@@ -279,7 +295,18 @@ final class MissionRecoveryTests: XCTestCase {
         try await model.open("welcome")
         try await model.readFuelShares()
         XCTAssertEqual(model.fuelPool?.dailyMicrofuel, 90_000_000)
-        XCTAssertEqual(model.fuelPool?.weights, ["welcome": 2, "config_dir": 1])
+        XCTAssertEqual(model.fuelPool?.weights, ["welcome": 2, "config_dir": 1, "transcript_path": 3])
+        fixture.requirePoolUpdate(true)
+        model.work { try await model.readFuelShares() }
+        try await finish(model)
+        XCTAssertEqual(model.alert, MissionTestProtocol.Host.poolUpdateMessage)
+        XCTAssertNil(model.fuelPool)
+        XCTAssertEqual(model.current?.id, "welcome")
+        fixture.requirePoolUpdate(false)
+        model.work { try await model.readFuelShares() }
+        try await finish(model)
+        XCTAssertNil(model.alert)
+        XCTAssertEqual(model.fuelPool?.weights.count, 3)
         model.interview(.sharedFuel, notes: "Preserve the guides", project: "app", cwd: "/work/app")
         try await finish(model)
         XCTAssertEqual(model.interview?.hostId, "studio")

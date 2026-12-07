@@ -82,7 +82,7 @@ final class MissionWorkspaceModel {
         try Task.checkCancellation()
         guard self.host == host, current?.id == mission.id, current?.fundingPool == poolId else { return }
         guard pool.weights[mission.id] != nil else {
-            throw VaporClientError.httpError(statusCode: 409, message: "This Mission’s share changed on its host.")
+            throw VaporClientError.httpError(statusCode: 409, message: "This Mission’s share changed on its host. Reload the Mission to see its current allocation.")
         }
         fuelPool = pool
     }
@@ -103,9 +103,6 @@ final class MissionWorkspaceModel {
             catch where Task.isCancelled {}
             catch VaporClientError.httpError(404, _) {
                 self.alert = self.screen == .list ? "Missions need Vapor 0.7.0 or later on the selected host. Check its version and reconnect." : "This record is unavailable on the selected host. Refresh to check again."
-            }
-            catch VaporClientError.httpError(409, let message) {
-                self.alert = message + " Reload the Mission before making another change."
             }
             catch { self.alert = error.localizedDescription }
         }
@@ -209,7 +206,8 @@ final class MissionWorkspaceModel {
             } catch VaporClientError.httpError(let status, let message) where [400, 409, 422].contains(status) {
                 try await self.journal.resolve(pending, mode: self.client.mode)
                 self.pending = nil
-                throw VaporClientError.httpError(statusCode: status, message: message)
+                let recovery = status == 409 ? " Reload the Mission before making another change." : ""
+                throw VaporClientError.httpError(statusCode: status, message: message + recovery)
             }
             try await self.journal.resolve(pending, mode: self.client.mode)
             try Task.checkCancellation()

@@ -418,9 +418,9 @@ struct AccountsSection: View {
 
     @ViewBuilder
     private var discoveryStatus: some View {
-        if LocalDaemonDiscovery.needsAccountDiscoveryUpdate(store.daemonVersion) {
+        if let update = LocalDaemonDiscovery.updateMessage(for: store.daemonVersion) {
             HStack(alignment: .top, spacing: 8) {
-                Text("Update to vapord \(LocalDaemonDiscovery.pinnedRelease) to use Missions on this Mac. Restart vapord after active sessions finish.")
+                Text(update)
                     .font(VaporFont.regular(11))
                     .foregroundStyle(VaporTheme.inkMuted)
                     .fixedSize(horizontal: false, vertical: true)
