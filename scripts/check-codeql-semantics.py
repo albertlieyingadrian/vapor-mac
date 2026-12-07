@@ -12,13 +12,14 @@ SOURCE = "Sources/VaporMacCore/AccountHelpers.swift"
 
 def verify(report):
     rows = list(csv.reader(report, strict=True))
-    columns = ["source", "returns", "attached", "dataFlow", "ambiguous"]
+    columns = ["source", "returns", "attached", "directReturns", "directInFlow", "ambiguous"]
     if len(rows) != 2 or rows[0] != columns or len(rows[1]) != len(columns) or rows[1][0] != SOURCE:
         raise ValueError(f"Expected one Swift semantic coverage row for {SOURCE}")
 
-    returns, attached, in_flow, ambiguous = map(int, rows[1][1:])
-    counts = f"{returns} returns, {attached} attached, {in_flow} in data flow, {ambiguous} ambiguous parents"
-    if returns <= 0 or returns != attached or returns != in_flow or ambiguous != 0:
+    returns, attached, direct, in_flow, ambiguous = map(int, rows[1][1:])
+    counts = (f"{returns} returns, {attached} attached, {in_flow} of {direct} direct returns in data flow, "
+              f"{ambiguous} ambiguous parents")
+    if returns != attached or not 0 < direct <= returns or direct != in_flow or ambiguous != 0:
         raise ValueError(f"Incomplete Swift semantic coverage for {SOURCE}: {counts}")
     return counts
 
