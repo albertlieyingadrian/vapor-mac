@@ -10,6 +10,7 @@ enum IOSPreviewScenario: String, CaseIterable {
     case missionDetail = "mission-detail"
     case missionRecovery = "mission-recovery"
     case missionPoolUpdate = "mission-pool-update"
+    case missionAnswerReceived = "mission-answer-received"
     case sessionDetail = "session-detail"
     case voiceComposer = "voice-composer"
     case composerKeyboard = "composer-keyboard"
@@ -29,6 +30,7 @@ enum IOSPreviewScenario: String, CaseIterable {
         case .missionDetail: .detail
         case .missionRecovery: .recovery
         case .missionPoolUpdate: .poolUpdate
+        case .missionAnswerReceived: .answerReceived
         default: nil
         }
     }
@@ -106,7 +108,7 @@ enum IOSPreview {
         guard let scenario = IOSPreviewScenario.current else { return }
         let valid: Bool
         switch scenario {
-        case .missionDetail, .missionRecovery, .missionPoolUpdate:
+        case .missionDetail, .missionRecovery, .missionPoolUpdate, .missionAnswerReceived:
             guard let missionReady else { return }
             valid = missionReady && store.selectedTab == .tasks && store.state.selectedHostId == "studio"
         case .offlineForumEdit, .offlineForumReopened:

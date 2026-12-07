@@ -144,7 +144,7 @@ struct MissionPageView: View {
                 } label: {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(mission.brief.title).font(VaporFont.bold(15))
-                        Text(mission.brief.project + " · " + state(mission)).foregroundStyle(VaporTheme.inkMuted)
+                        Text(mission.brief.project + " · " + MissionWorkspaceModel.state(mission)).foregroundStyle(VaporTheme.inkMuted)
                     }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
                         .background(VaporTheme.fieldBg, in: RoundedRectangle(cornerRadius: 6))
                 }.buttonStyle(.plain).accessibilityIdentifier("mission.row." + mission.id)
@@ -155,19 +155,6 @@ struct MissionPageView: View {
             if model.listCursor != nil { action("First page") { model.work { try await model.list() } } }
         } else if !model.busy {
             action("Reconnect") { model.work { try await model.list() } }
-        }
-    }
-
-    private func state(_ m: VaporMission) -> String {
-        if m.status != .active { return m.status.rawValue.capitalized }
-        if m.activeRunId != nil { return "Pass admitted" }
-        if m.pendingWake && m.balanceMicrofuel < m.brief.estimateMicrofuel { return "Waiting for fuel" }
-        if m.pendingWake { return "Ready for a pass" }
-        switch m.brief.wake.kind {
-        case .question: return "Waiting for a Forum answer"
-        case .event: return "Waiting for an event"
-        case .at, .interval: return "Scheduled"
-        case .manual: return "Waiting for you"
         }
     }
 
@@ -191,8 +178,8 @@ struct MissionPageView: View {
             action("Refresh") { model.work { try await model.open(m.id) } }
         }
         Text(m.brief.title).font(VaporFont.bold(22))
-        Text(m.brief.project + " · " + state(m)).foregroundStyle(VaporTheme.accent)
-        if let q = model.question {
+        Text(m.brief.project + " · " + MissionWorkspaceModel.state(m, question: model.linkedQuestion)).foregroundStyle(VaporTheme.accent)
+        if let q = model.linkedQuestion {
             VaporHairline()
             Text("Forum question").font(VaporFont.bold(15))
             Text(q.question).textSelection(.enabled)

@@ -66,13 +66,40 @@ final class MissionWorkspaceModel {
     }
 
     private func adopt(_ mission: VaporMission) {
-        if current?.id != mission.id || current?.brief.project != mission.brief.project || current?.brief.cwd != mission.brief.cwd {
+        if current?.host != mission.host || current?.id != mission.id || current?.brief.project != mission.brief.project || current?.brief.cwd != mission.brief.cwd {
             clearInteraction()
         } else if current?.nextWorkClass != mission.nextWorkClass || current?.brief.workClass != mission.brief.workClass {
             preview = nil
         }
+        if current?.brief.wake.kind != mission.brief.wake.kind || current?.brief.wake.questionId != mission.brief.wake.questionId {
+            question = nil
+            answer = ""
+            keep = false
+        }
         if current?.fundingPool != mission.fundingPool { fuelPool = nil }
         current = mission
+    }
+
+    var linkedQuestion: ForumQuestion? {
+        guard let current, current.host == host, current.brief.wake.kind == .question,
+              let question, question.project == current.brief.project, question.id == current.brief.wake.questionId else { return nil }
+        return question
+    }
+
+    static func state(_ mission: VaporMission, question: ForumQuestion? = nil) -> String {
+        if mission.status != .active { return mission.status.rawValue.capitalized }
+        if mission.activeRunId != nil { return "Pass admitted" }
+        if mission.pendingWake { return mission.balanceMicrofuel < mission.brief.estimateMicrofuel ? "Waiting for fuel" : "Ready for a pass" }
+        switch mission.brief.wake.kind {
+        case .question:
+            guard let question, question.id == mission.brief.wake.questionId,
+                  question.project == mission.brief.project else { return "Linked Forum question" }
+            // Older ledgers omit an answered wake until admission. A later pass can also reuse a consumed question.
+            return question.answer == nil ? "Waiting for a Forum answer" : "Forum answer received"
+        case .event: return "Waiting for an event"
+        case .at, .interval: return "Scheduled"
+        case .manual: return "Waiting for you"
+        }
     }
 
     func readFuelShares() async throws {
@@ -125,12 +152,13 @@ final class MissionWorkspaceModel {
         guard let host else { return }
         let mission = try await client.mission(host: host, id: id)
         try Task.checkCancellation()
+        guard self.host == host else { return }
+        try await showDetail(mission)
+    }
+
+    private func showDetail(_ mission: VaporMission) async throws {
+        let host = mission.host
         adopt(mission)
-        if question?.id != mission.brief.wake.questionId {
-            question = nil
-            answer = ""
-            keep = false
-        }
         passes = []
         passCursor = nil
         nextPass = nil
@@ -141,9 +169,15 @@ final class MissionWorkspaceModel {
             do {
                 let reply = try await client.missionQuestion(host: host, project: mission.brief.project, id: questionId)
                 try Task.checkCancellation()
+                guard self.host == host, current == mission else { return }
                 question = reply
                 if reply.answer != nil { answer = ""; keep = false }
-            } catch { failures.append("Forum question: " + error.localizedDescription) }
+            } catch {
+                try Task.checkCancellation()
+                guard self.host == host, current == mission else { return }
+                question = nil
+                failures.append("Forum question: " + error.localizedDescription)
+            }
         }
         do { try await history(after: nil) }
         catch { failures.append("Pass history: " + error.localizedDescription) }
@@ -155,8 +189,9 @@ final class MissionWorkspaceModel {
         guard let host, let prior = current, prior.id == id else { return }
         let updated = try await client.mission(host: host, id: id)
         try Task.checkCancellation()
-        if updated.revision != prior.revision {
-            try await open(id)
+        guard self.host == host, current == prior else { return }
+        if updated.revision != prior.revision || (updated.brief.wake.kind == .question && linkedQuestion?.answer == nil) {
+            try await showDetail(updated)
         } else {
             current = updated
             try await history(after: nil)
@@ -269,8 +304,7 @@ final class MissionWorkspaceModel {
     }
 
     func submitAnswer() {
-        guard let host, let question, let current, question.isUnansweredOwnerQuestion,
-              current.brief.project == question.project else { return }
+        guard let host, let question = linkedQuestion, let current, question.isUnansweredOwnerQuestion else { return }
         let text = answer.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         work {

@@ -13,6 +13,11 @@ private final class MissionTestProtocol: URLProtocol, @unchecked Sendable {
         private var explicitCursor = true
         private var requests: [(Int, String?)] = []
         private var poolNeedsUpdate = false
+        enum QuestionRead { case unanswered, answered, expired, otherHost, otherProject, otherQuestion }
+        private var questionRead: QuestionRead?
+        private var questionReads = 0
+        func question(_ response: QuestionRead) { lock.withLock { questionRead = response } }
+        func questionReadCount() -> Int { lock.withLock { questionReads } }
         static let poolUpdateMessage = "Remote fuel pools require a stable Vapor host 0.7.2 or later. Update the selected host or run vapor mission pool and vapor mission share directly on it."
 
         func paging(maximum: Int, explicit: Bool) {
@@ -21,7 +26,7 @@ private final class MissionTestProtocol: URLProtocol, @unchecked Sendable {
         func seenLimits() -> [Int] { lock.withLock { requests.map(\.0) } }
         func seenCursors() -> [String?] { lock.withLock { requests.map(\.1) } }
 
-        func reset() { lock.withLock { writes = []; revision = 2; grants = 0; pageLimit = nil; requests = []; reportedHost = "studio"; poolNeedsUpdate = false } }
+        func reset() { lock.withLock { writes = []; revision = 2; grants = 0; pageLimit = nil; requests = []; reportedHost = "studio"; poolNeedsUpdate = false; questionRead = nil; questionReads = 0 } }
         func evidence() -> ([Data], Int) { lock.withLock { (writes, grants) } }
 
         private var reportedHost = "studio"
@@ -57,7 +62,16 @@ private final class MissionTestProtocol: URLProtocol, @unchecked Sendable {
                 guard URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains(
                     URLQueryItem(name: "host_id", value: "studio")) == true else { throw VaporClientError.invalidURL }
                 func row() -> [String: Any] {
-                    ["id":"welcome", "host":"studio", "revision":revision, "status":"active",
+                    if questionRead != nil {
+                        // Vapor 0.7.3 list and detail after a 500-fuel pass on a 400-fuel balance.
+                        return ["id":"welcome", "host":"studio", "revision":5, "status":"active", "pending_wake":false,
+                                "balance_microfuel": -99_965_278, "goals":[], "next_work_class":"complex",
+                                "brief":["title":"Keep the synth guide playable", "project":"app", "cwd":"/work/app",
+                                         "instructions":"Repair the sample project", "work_class":"taste", "daily_microfuel":200_000_000,
+                                         "estimate_microfuel":200_000_000, "capacity_microfuel":400_000_000,
+                                         "wake":["kind":"question", "question_id":"q-preset"]]]
+                    }
+                    return ["id":"welcome", "host":"studio", "revision":revision, "status":"active",
                      "funding_pool":"studio-days", "balance_microfuel": 100 + 10 * grants, "pending_wake":false, "goals":[],
                      "brief":["title":"Review onboarding", "project":"app", "cwd":"/work/app", "instructions":"Check the welcome screen.",
                               "work_class":"taste", "daily_microfuel":10, "estimate_microfuel":10, "capacity_microfuel":150, "wake":["kind":"manual"]]]
@@ -80,6 +94,21 @@ private final class MissionTestProtocol: URLProtocol, @unchecked Sendable {
                 }
                 let result: Any
                 switch url.lastPathComponent {
+                case "q-preset":
+                    questionReads += 1
+                    guard let questionRead, url.path == "/api/relay/v1/forum/questions/q-preset",
+                          request.value(forHTTPHeaderField: "Authorization") == "Bearer preview",
+                          URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains(
+                            URLQueryItem(name: "project", value: "app")) == true else { return (403, Data()) }
+                    if questionRead == .expired { return (401, Data()) }
+                    var question: [String: Any] = ["id": questionRead == .otherQuestion ? "other" : "q-preset",
+                        "project": questionRead == .otherProject ? "docs" : "app", "audience":"owner", "author":"mission",
+                        "question":"Which preset opens the guide?", "created_at_secs":12, "updated_at_secs":23]
+                    if questionRead != .unanswered {
+                        question["answer"] = "Lantern"
+                        question["promoted_decision_id"] = "decision-1"
+                    }
+                    result = ["host": questionRead == .otherHost ? "other" : "studio", "question":question]
                 case "studio-days":
                     if poolNeedsUpdate {
                         let error = ["error": ["code": "HOST_UPDATE_REQUIRED", "message": Self.poolUpdateMessage]]
@@ -252,6 +281,64 @@ final class MissionRecoveryTests: XCTestCase {
         model.draft.cwd = "/work/other"
         XCTAssertNil(model.interview)
         XCTAssertEqual(model.notes, "")
+    }
+
+    func testAnsweredForumWakeOnOlderHostRecoversWithoutChangingTheMissionRevision() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MissionTestProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let server = MissionTestProtocol.host
+        server.reset()
+        server.question(.unanswered)
+        let client = VaporClient(mode: .cloudRelay(baseURL: .init(string: "https://relay.example/api/relay")!, token: "preview"), session: session)
+        let model = MissionWorkspaceModel(client: client, host: "studio")
+        try await model.list()
+        let row = try XCTUnwrap(model.rows.first)
+        XCTAssertEqual(MissionWorkspaceModel.state(row), "Linked Forum question")
+        XCTAssertEqual(server.questionReadCount(), 0)
+
+        try await model.open("welcome")
+        let mission = try XCTUnwrap(model.current)
+        XCTAssertEqual(MissionWorkspaceModel.state(mission, question: model.linkedQuestion), "Waiting for a Forum answer")
+        // The owner answers in Forum, without changing the 0.7.3 Mission revision.
+        for invalid in [MissionTestProtocol.Host.QuestionRead.expired, .otherHost, .otherProject, .otherQuestion] {
+            server.question(invalid)
+            model.work { try await model.refreshLive("welcome") }
+            try await finish(model)
+            XCTAssertNotNil(model.alert)
+            XCTAssertNil(model.linkedQuestion)
+            XCTAssertEqual(model.current, mission)
+            XCTAssertEqual(MissionWorkspaceModel.state(mission, question: model.linkedQuestion), "Linked Forum question")
+        }
+        server.question(.answered)
+        model.work { try await model.refreshLive("welcome") }
+        try await finish(model)
+        XCTAssertNil(model.alert)
+        let question = try XCTUnwrap(model.linkedQuestion)
+        XCTAssertEqual(question.answer, "Lantern")
+        XCTAssertEqual(question.keptDecisionId, "decision-1")
+        XCTAssertEqual(MissionWorkspaceModel.state(mission, question: question), "Forum answer received")
+        XCTAssertEqual(model.current?.revision, row.revision)
+        let count = server.questionReadCount()
+        try await model.refreshLive("welcome")
+        XCTAssertEqual(server.questionReadCount(), count)
+
+        func changed(_ values: [String: Any]) throws -> VaporMission {
+            let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: MissionWire.encode(mission)) as? [String: Any])
+            return try MissionWire.decode(VaporMission.self, from: JSONSerialization.data(withJSONObject: payload.merging(values) { _, new in new }))
+        }
+        for (fields, expected): ([String: Any], String) in [
+            // A later checkpoint can name the same question after its answer already woke a pass.
+            (["pending_wake":false, "balance_microfuel":199_840_000], "Forum answer received"),
+            (["pending_wake":true], "Waiting for fuel"),
+            (["pending_wake":true, "balance_microfuel":200_000_000], "Ready for a pass"),
+            (["pending_wake":true, "active_run_id":"next"], "Pass admitted"),
+            (["status":"paused", "pending_wake":true], "Paused"),
+            (["status":"ended", "pending_wake":true], "Ended")
+        ] {
+            XCTAssertEqual(MissionWorkspaceModel.state(try changed(fields), question: question), expected)
+        }
     }
 
     func testSavedOversizeRelayChangeCanBeReplacedWithoutAHostWrite() async throws {

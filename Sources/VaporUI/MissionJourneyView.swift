@@ -4,7 +4,7 @@ import VaporMacCore
 
 /// Shared synthetic ledger projection for the real Mac and iPhone Mission detail views.
 public struct MissionJourneyView: View {
-    public enum Scene { case detail, recovery, poolUpdate }
+    public enum Scene { case detail, recovery, poolUpdate, answerReceived }
     let scene: Scene
     let report: (Bool) -> Void
     @State private var model: MissionWorkspaceModel
@@ -14,7 +14,12 @@ public struct MissionJourneyView: View {
         self.report = report
         let client = VaporClient(mode: .local(.defaultLocal))
         let model = MissionWorkspaceModel(client: client, host: "studio")
-        let payload = #"""
+        let payload = scene == .answerReceived ? #"""
+        {"id":"guide","host":"studio","revision":5,"status":"active","balance_microfuel":-99965278,"pending_wake":false,
+         "brief":{"title":"Keep the synth guide playable","instructions":"Review the opening sound in the guide.","project":"sample",
+          "cwd":"/work/sample","work_class":"taste","daily_microfuel":200000000,"capacity_microfuel":400000000,"estimate_microfuel":200000000,
+          "wake":{"kind":"question","question_id":"q-preset"}},"last_result":"Repaired the opening preset.","goals":[{"title":"Repair sample","done":true}]}
+        """# : #"""
         {"id":"onboarding","host":"studio","revision":7,"status":"active","balance_microfuel":65000000,"pending_wake":false,"funding_pool":"release",
          "brief":{"title":"Keep onboarding clear","instructions":"Review the first five minutes for new users.","project":"app",
           "cwd":"/work/app","work_class":"taste","daily_microfuel":40000000,"capacity_microfuel":80000000,"estimate_microfuel":15000000,
@@ -22,7 +27,9 @@ public struct MissionJourneyView: View {
         """#
         do {
             let mission = try MissionWire.decode(VaporMission.self, from: Data(payload.utf8))
-            let question = #"{"id":"q-23","project":"app","audience":"owner","author":"designer","question":"Can people try the app before connecting an account?","created_at_secs":12,"updated_at_secs":12}"#
+            let question = scene == .answerReceived
+                ? #"{"id":"q-preset","project":"sample","audience":"owner","author":"mission","question":"Which preset opens the guide?","answer":"Lantern","answered_by":"owner","promoted_decision_id":"decision-1","created_at_secs":12,"updated_at_secs":23}"#
+                : #"{"id":"q-23","project":"app","audience":"owner","author":"designer","question":"Can people try the app before connecting an account?","created_at_secs":12,"updated_at_secs":12}"#
             model.current = mission
             model.rows = [mission]
             model.loaded = true
@@ -38,6 +45,7 @@ public struct MissionJourneyView: View {
             case .poolUpdate:
                 let refusal = #"{"error":{"code":"HOST_UPDATE_REQUIRED","message":"Remote fuel pools require a stable Vapor host 0.7.2 or later. Update the selected host or run vapor mission pool and vapor mission share directly on it."}}"#
                 model.alert = VaporClient.classifyHTTPError(statusCode: 409, data: Data(refusal.utf8)).localizedDescription
+            case .answerReceived: break
             }
         } catch { preconditionFailure("Invalid Mission journey fixture: \(error)") }
         _model = State(initialValue: model)
@@ -55,6 +63,9 @@ public struct MissionJourneyView: View {
                 case .detail: valid = model.pending == nil && model.fuelPool?.weights[model.current?.id ?? ""] == 2
                 case .recovery: valid = model.pending?.missionId == model.current?.id && model.pending?.expectedRevision == 7
                 case .poolUpdate: valid = model.pending == nil && model.fuelPool == nil && model.alert?.contains("vapor mission pool") == true
+                case .answerReceived:
+                    valid = model.current.map { MissionWorkspaceModel.state($0, question: model.linkedQuestion) } == "Forum answer received"
+                        && model.linkedQuestion?.answer == "Lantern" && model.current?.pendingWake == false
                 }
                 report(consistent && valid)
             }
