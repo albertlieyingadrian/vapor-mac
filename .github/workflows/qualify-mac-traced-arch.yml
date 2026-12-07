@@ -26,5 +26,7 @@ jobs:
           languages: swift
           build-mode: manual
           threads: 2
-      - name: Compare implicit and explicitly targeted Mach-O results
+      - name: Check genuine Apple products and failure recovery under the tracer
+        run: bash scripts/test-codeql-apple-product.sh
+      - name: Validate the explicitly targeted SwiftBuild executable
         run: bash scripts/qualify-mac-traced-arch.sh
