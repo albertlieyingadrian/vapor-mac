@@ -239,6 +239,11 @@ enum SnapshotRenderer {
                 store.state.accounts = []
                 return AnyView(makeRoot(store: store))
             }),
+            ("54-onboarding-prerelease-host.png", {
+                let store = makeStore(nowSecs: baseNow, page: .pool, tab: .home, tasks: [], browserTabs: [], daemonVersion: "0.8.0-beta.1")
+                store.state.accounts = []
+                return AnyView(makeRoot(store: store))
+            }),
             ("12-recovery-claim-reset-signin.png", {
                 let store = makeStore(nowSecs: baseNow, page: .pool, tab: .home, tasks: [], browserTabs: [])
                 store.showNotice(
