@@ -52,6 +52,14 @@ private final class MissionTestProtocol: URLProtocol, @unchecked Sendable {
                 switch url.lastPathComponent {
                 case "missions": result = ["host":"studio", "missions":[row()]]
                 case "welcome": result = row()
+                case "docs":
+                    var other = row()
+                    other["id"] = "docs"
+                    var brief = other["brief"] as! [String: Any]
+                    brief["project"] = "docs"
+                    brief["cwd"] = "/work/docs"
+                    other["brief"] = brief
+                    result = other
                 case "passes": result = ["host":"studio", "passes":[]]
                 case "commands":
                     let body: Data
@@ -175,6 +183,68 @@ final class MissionRecoveryTests: XCTestCase {
             XCTAssertTrue(message.contains("owning host"))
         }
         XCTAssertEqual(server.seenCursors(), Array(repeating: "m1", count: 5))
+    }
+
+    func testProjectAndMissionSwitchDiscardPrivateInputsWhileRefreshKeepsThem() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MissionTestProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        MissionTestProtocol.host.reset()
+        let model = MissionWorkspaceModel(client: VaporClient(mode: .local(.defaultLocal), session: session), host: "studio")
+        try await model.open("welcome")
+        let task = TaskRecord(id: "t", prompt: "Discuss app", title: "Interview", provider: .codex, cwd: "/work/app",
+                              project: "app", rexSession: "app", state: .working, headline: "", createdAtSecs: 1, updatedAtSecs: 2)
+        model.notes = "App interview notes"
+        model.interview = task
+        model.grant = "40"
+        model.eventId = "app-review"
+        model.showingGrant = true
+        try await model.open("welcome")
+        XCTAssertEqual(model.notes, "App interview notes")
+        XCTAssertEqual(model.interview, task)
+        try await model.open("docs")
+        XCTAssertEqual(model.notes, "")
+        XCTAssertNil(model.interview)
+        XCTAssertEqual(model.grant, "")
+        XCTAssertEqual(model.eventId, "")
+        XCTAssertFalse(model.showingGrant)
+        model.edit(nil, seed: nil, project: nil)
+        model.draft.project = "app"
+        model.interview = task
+        model.notes = "App workspace"
+        model.draft.cwd = "/work/other"
+        XCTAssertNil(model.interview)
+        XCTAssertEqual(model.notes, "")
+    }
+
+    func testSavedOversizeRelayChangeCanBeReplacedWithoutAHostWrite() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MissionTestProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        MissionTestProtocol.host.reset()
+        let client = VaporClient(mode: .cloudRelay(baseURL: .init(string: "https://relay.example")!, token: "preview"), session: session)
+        let journal = MissionCommandJournal(root: root)
+        let model = MissionWorkspaceModel(client: client, host: "studio", journal: journal)
+        let original = try await client.mission(host: "studio", id: "welcome")
+        var huge = original.brief
+        huge.instructions = String(repeating: "\"", count: 33_000)
+        let rejected = MissionCommand(missionId: original.id, host: "studio", expectedRevision: 2, action: .init(.edit, brief: huge))
+        try await journal.reserve(rejected, mode: client.mode)
+        try await model.list()
+        XCTAssertEqual(model.pending, rejected)
+        model.retry()
+        try await finish(model)
+        XCTAssertNil(model.pending)
+        XCTAssertTrue(model.alert?.contains("64 KiB") == true)
+        XCTAssertEqual(MissionTestProtocol.host.evidence().0.count, 0)
+        let next = MissionCommand(missionId: original.id, host: "studio", expectedRevision: 2, action: .init(.grant, microfuel: 10))
+        try await journal.reserve(next, mode: client.mode)
+        let recovered = try await journal.pending(client.mode, host: "studio")
+        XCTAssertEqual(recovered, next)
     }
 
     func testEditingPreservesSpareCapacityScopeAndSourceSession() throws {

@@ -115,7 +115,10 @@ public struct VaporMission: Codable, Equatable, Identifiable, Sendable {
 
 public struct MissionCommand: Codable, Equatable, Sendable {
     public struct Action: Codable, Equatable, Sendable {
-        public enum Kind: String, Codable, Sendable { case create, edit, pause, resume, end, wake, grant, signal }
+        public enum Kind: String, Codable, Sendable {
+            case create, edit, pause, resume, end, wake, grant, signal
+            case disableSpareCapacity = "disable_spare_capacity"
+        }
         public let kind: Kind
         public let brief: MissionBrief?
         public let microfuel: Int64?
@@ -327,7 +330,11 @@ extension VaporClient {
 
     public func sendMission(_ command: MissionCommand) async throws -> VaporMission {
         guard MissionWire.accepts(id: command.missionId) else { throw VaporClientError.invalidURL }
-        let data = try await missionData("/v1/missions/commands", host: command.host, body: MissionWire.encode(command))
+        let body = try MissionWire.encode(command)
+        if mode.isCloudRelay && body.count > 65_536 {
+            throw VaporClientError.httpError(statusCode: 400, message: "This change exceeds the relay’s 64 KiB request limit. Shorten the brief or submit it on the owning host.")
+        }
+        let data = try await missionData("/v1/missions/commands", host: command.host, body: body)
         let result = try missionResult(data, host: command.host, id: command.missionId)
         // A previously received named event can legitimately return the unchanged ledger.
         if command.action.kind != .signal && result.revision <= command.expectedRevision {

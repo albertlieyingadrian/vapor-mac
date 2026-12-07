@@ -61,8 +61,6 @@ struct MissionPageView: View {
     var localSeed = false
     var frozen = false
     @State private var menus = VaporOverlayCoordinator()
-    @State private var notes = ""
-    @State private var showingGrant = false
     @Environment(\.scenePhase) private var scenePhase
 
     init(client: VaporClient, host: String?, projects: [ProjectInfo], seed: TaskRecord?, openSession: @escaping (TaskRecord) -> Void) {
@@ -90,7 +88,7 @@ struct MissionPageView: View {
                     Text(alert).foregroundStyle(VaporTheme.warn).textSelection(.enabled)
                 }
                 if let pending = model.pending {
-                    Text("Awaiting confirmation from the host for " + pending.action.kind.rawValue + " · " + pending.missionId).textSelection(.enabled)
+                    Text("Awaiting confirmation from the host for " + pending.action.kind.rawValue.replacingOccurrences(of: "_", with: " ") + " · " + pending.missionId).textSelection(.enabled)
                     action("Retry the same change") { model.retry() }
                 }
                 Group {
@@ -120,14 +118,12 @@ struct MissionPageView: View {
             }
         }
         .onDisappear { model.stop() }
-        .onChange(of: model.draft.project) { _, _ in model.preview = nil }
-        .onChange(of: model.draft.cwd) { _, _ in model.preview = nil }
         .task(id: scenePhase) {
             guard !frozen, scenePhase == .active else { return }
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }
                 guard model.screen == .detail, model.pending == nil, model.answer.isEmpty, !model.confirmingEnd,
-                      model.grant.isEmpty, !model.busy, let record = model.current else { continue }
+                      model.grant.isEmpty, model.notes.isEmpty, model.eventId.isEmpty, !model.showingGrant, !model.busy, let record = model.current else { continue }
                 // Only refresh the first history page while the owner is reading the detail.
                 if model.passCursor == nil { model.work { try await model.refreshLive(record.id) } }
             }
@@ -214,6 +210,9 @@ struct MissionPageView: View {
         if let seed = m.brief.sourceTaskId { Text("Source session  " + seed).textSelection(.enabled) }
         if let spare = m.brief.spareCapacity {
             Text("Spare capacity only · protect " + MissionFuel.format(spare.interactiveReserveMicrofuel) + " fuel · reset within " + String(spare.withinSecs) + "s")
+            if m.status != .ended {
+                action("Remove spare-capacity condition") { model.issue(.init(.disableSpareCapacity)) }
+            }
         }
         if let event = m.pendingEvent { Text("Pending event  " + event.key + " · " + event.eventId) }
         if let pool = m.fundingPool { Text("Shared budget  " + pool) }
@@ -236,18 +235,18 @@ struct MissionPageView: View {
                 action("Signal " + key) { model.issue(.init(.signal, key: key, eventId: model.eventId)) }
                     .disabled(model.eventId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-            if showingGrant {
+            if model.showingGrant {
                 field("Grant fuel", $model.grant)
                 HStack {
                     action("Add fuel") {
                         guard let n = MissionFuel.parse(model.grant), n > 0 else { model.alert = "Enter a positive fuel amount."; return }
                         model.issue(.init(.grant, microfuel: n))
                         model.grant = ""
-                        showingGrant = false
+                        model.showingGrant = false
                     }
-                    action("Cancel grant") { showingGrant = false; model.grant = "" }
+                    action("Cancel grant") { model.showingGrant = false; model.grant = "" }
                 }
-            } else { action("Grant fuel…") { showingGrant = true } }
+            } else { action("Grant fuel…") { model.showingGrant = true } }
         }
         if let last = m.lastResult { Text("Last result").font(VaporFont.bold(15)); Text(last).textSelection(.enabled) }
         if !m.goals.isEmpty {
@@ -326,7 +325,11 @@ struct MissionPageView: View {
         } else { field("Fuel per day", $model.draft.daily) }
         field("Savings cap", $model.draft.capacity)
         field("Estimated fuel per pass", $model.draft.estimate)
-        action(model.draft.spareOnly ? "✓ Use spare capacity only" : "Use spare capacity only") { model.draft.spareOnly.toggle() }
+        if model.current?.brief.spareCapacity != nil {
+            Text("Use spare capacity only").font(VaporFont.bold(13))
+        } else {
+            action(model.draft.spareOnly ? "✓ Use spare capacity only" : "Use spare capacity only") { model.draft.spareOnly.toggle() }
+        }
         if model.draft.spareOnly {
             field("Fuel reserved for interactive work", $model.draft.reserve)
             field("Quota reset window in seconds", $model.draft.within)
@@ -370,7 +373,7 @@ struct MissionPageView: View {
                 Text(r.model + " · " + r.effort + " · " + r.accountId).textSelection(.enabled)
             }
         }
-        field("What would you like to work out?", $notes, multiline: true)
+        field("What would you like to work out?", $model.notes, multiline: true)
         ViewThatFits(in: .horizontal) {
             HStack { setupActions(project: project, cwd: cwd) }
             VStack(alignment: .leading) { setupActions(project: project, cwd: cwd) }
@@ -384,9 +387,9 @@ struct MissionPageView: View {
     @ViewBuilder private func setupActions(project: String, cwd: String) -> some View {
         action("Discuss Mission") {
             let brief = model.screen == .editor ? model.draft.instructions : model.current?.brief.instructions ?? ""
-            model.interview(routing: false, notes: [brief, notes].filter { !$0.isEmpty }.joined(separator: "\n"), project: project, cwd: cwd)
+            model.interview(routing: false, notes: [brief, model.notes].filter { !$0.isEmpty }.joined(separator: "\n"), project: project, cwd: cwd)
         }
-        action("Discuss routing") { model.interview(routing: true, notes: notes, project: project, cwd: cwd) }
+        action("Discuss routing") { model.interview(routing: true, notes: model.notes, project: project, cwd: cwd) }
     }
 
     private func action(_ label: String, primary: Bool = false, _ body: @escaping () -> Void) -> some View {

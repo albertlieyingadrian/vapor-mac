@@ -24,6 +24,12 @@ final class MissionWireTests: XCTestCase, @unchecked Sendable {
         XCTAssertNotEqual(command.requestId, MissionCommand(missionId: "onboarding", host: "studio", expectedRevision: 4, action: .init(.grant, microfuel: 12)).requestId)
     }
 
+    func testRemovingSpareCapacityIsAnExplicitHostCommand() throws {
+        let command = MissionCommand(missionId: "guides", host: "studio", expectedRevision: 2, action: .init(.disableSpareCapacity))
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: MissionWire.encode(command)) as? [String: Any])
+        XCTAssertEqual(json["action"] as? [String: String], ["kind": "disable_spare_capacity"])
+    }
+
     #if canImport(CryptoKit)
     func testUnconfirmedChangeSurvivesReopenOnlyInTheSamePairingAndHost() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

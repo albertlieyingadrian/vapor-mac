@@ -24,8 +24,15 @@ final class MissionWorkspaceModel {
     var keep = false
     var grant = ""
     var eventId = ""
+    var notes = ""
+    var showingGrant = false
     var confirmingEnd = false
-    var draft = MissionDraft()
+    var draft = MissionDraft() {
+        didSet {
+            if draft.project != oldValue.project || draft.cwd != oldValue.cwd { clearInteraction() }
+            else if draft.workClass != oldValue.workClass { preview = nil }
+        }
+    }
     private(set) var listCursor: String?
     private(set) var passCursor: String?
     private(set) var nextList: String?
@@ -38,6 +45,30 @@ final class MissionWorkspaceModel {
         self.journal = journal
         self.client = client
         self.host = host
+    }
+
+    private func clearInteraction() {
+        notes = ""
+        grant = ""
+        eventId = ""
+        answer = ""
+        keep = false
+        confirmingEnd = false
+        showingGrant = false
+        interview = nil
+        routing = nil
+        preview = nil
+        question = nil
+        historicQuestion = nil
+    }
+
+    private func adopt(_ mission: VaporMission) {
+        if current?.id != mission.id || current?.brief.project != mission.brief.project || current?.brief.cwd != mission.brief.cwd {
+            clearInteraction()
+        } else if current?.nextWorkClass != mission.nextWorkClass || current?.brief.workClass != mission.brief.workClass {
+            preview = nil
+        }
+        current = mission
     }
 
     func stop() {
@@ -82,17 +113,15 @@ final class MissionWorkspaceModel {
         guard let host else { return }
         let mission = try await client.mission(host: host, id: id)
         try Task.checkCancellation()
-        current = mission
-        confirmingEnd = false
-        question = nil
-        historicQuestion = nil
-        answer = ""
-        keep = false
+        adopt(mission)
+        if question?.id != mission.brief.wake.questionId {
+            question = nil
+            answer = ""
+            keep = false
+        }
         passes = []
         passCursor = nil
         nextPass = nil
-        routing = nil
-        preview = nil
         screen = .detail
         // Keep the live brief visible if either ancillary read is unavailable.
         var failures: [String] = []
@@ -101,6 +130,7 @@ final class MissionWorkspaceModel {
                 let reply = try await client.missionQuestion(host: host, project: mission.brief.project, id: questionId)
                 try Task.checkCancellation()
                 question = reply
+                if reply.answer != nil { answer = ""; keep = false }
             } catch { failures.append("Forum question: " + error.localizedDescription) }
         }
         do { try await history(after: nil) }
@@ -131,13 +161,11 @@ final class MissionWorkspaceModel {
     }
 
     func edit(_ record: VaporMission?, seed: TaskRecord?, project: ProjectInfo?) {
+        clearInteraction()
         current = record
         draft = MissionDraft(record: record, seed: seed, project: project)
         screen = .editor
         alert = nil
-        preview = nil
-        routing = nil
-        interview = nil
     }
 
     func issue(_ action: MissionCommand.Action) {
@@ -163,7 +191,7 @@ final class MissionWorkspaceModel {
             try await self.journal.resolve(pending, mode: self.client.mode)
             try Task.checkCancellation()
             self.pending = nil
-            self.current = record
+            self.adopt(record)
             self.screen = .detail
             try await self.open(record.id)
         }
@@ -300,7 +328,7 @@ struct MissionDraft {
         var spare: MissionSpareCapacity?
         if spareOnly {
             guard let protected = MissionFuel.parse(reserve), let window = UInt64(within), (1...604_800).contains(window),
-                  !estimate.addingReportingOverflow(protected).overflow else {
+                  protected <= (1 << 52), estimate <= (1 << 52) - protected else {
                 throw invalid("Enter a nonnegative interactive fuel reserve and a reset window of 1 to 604800 seconds.")
             }
             spare = MissionSpareCapacity(interactiveReserveMicrofuel: protected, withinSecs: window)
