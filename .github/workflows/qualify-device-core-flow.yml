@@ -1,0 +1,99 @@
+name: Diagnose compiled arm64 iPhone account helpers
+on:
+  push:
+    branches: [qualify/mission-device-core-control-flow]
+permissions:
+  contents: read
+jobs:
+  core:
+    runs-on: macos-26-intel # cost-lint: native-surface
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Resolve the shipping package scheme and locked inputs
+        run: |
+          set -euo pipefail
+          source scripts/apple-toolchain.sh
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun swift --version
+          xcrun --sdk iphoneos --show-sdk-version
+          mkdir -p .swiftpm/xcode/package.xcworkspace/xcshareddata/swiftpm
+          cp Package.resolved .swiftpm/xcode/package.xcworkspace/xcshareddata/swiftpm/Package.resolved
+          xcodebuild -onlyUsePackageVersionsFromResolvedFile -scheme VaporMacCore -configuration Debug \
+            -clonedSourcePackagesDirPath "$GITHUB_WORKSPACE/.build" -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/core-build" -resolvePackageDependencies
+      - id: codeql
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: swift
+          build-mode: manual
+          threads: 2
+          db-location: ${{ runner.temp }}/core-db
+      - name: Trace the real iPhone core product and retain its compiler inputs
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/evidence"
+          log="$RUNNER_TEMP/evidence/core-build.log"
+          if ! xcodebuild -onlyUsePackageVersionsFromResolvedFile -verbose -jobs 2 -scheme VaporMacCore \
+              -clonedSourcePackagesDirPath "$GITHUB_WORKSPACE/.build" -configuration Debug -destination 'generic/platform=iOS' \
+              -derivedDataPath "$RUNNER_TEMP/core-build" ARCHS=arm64 CODE_SIGNING_ALLOWED=NO \
+              SWIFT_ENABLE_EXPLICIT_MODULES=NO CLANG_ENABLE_EXPLICIT_MODULES=NO "OTHER_SWIFT_FLAGS=\$(inherited) -j2" build > "$log" 2>&1; then
+            tail -n 100 "$log"
+            exit 1
+          fi
+          python3 - <<'PY'
+          from pathlib import Path
+          import os, subprocess, shlex
+          root = Path(os.environ['GITHUB_WORKSPACE'])
+          temp = Path(os.environ['RUNNER_TEMP'])
+          expected = {root / name for name in subprocess.check_output(['git','ls-files','Sources/VaporMacCore/*.swift'], text=True).splitlines()}
+          candidates = list((temp/'core-build').rglob('*.SwiftFileList'))
+          for path in candidates:
+              compiled = {Path(name) for name in shlex.split(path.read_text())}
+              if expected and expected <= compiled:
+                  (temp/'evidence'/'core.SwiftFileList').write_text(path.read_text())
+                  print('All', len(expected), 'tracked Core sources compiled:', path)
+                  break
+          else:
+              raise SystemExit(f'No Core driver file list among {candidates}')
+          objects = list((temp/'core-build').rglob('AccountHelpers.o'))
+          for obj in objects:
+              subprocess.run(['xcrun','vtool','-show-build',str(obj)],check=True)
+              if 'platform IOS' in subprocess.check_output(['xcrun','vtool','-show-build',str(obj)],text=True) and subprocess.check_output(['xcrun','lipo','-archs',str(obj)],text=True).strip() == 'arm64':
+                  break
+          else:
+              raise SystemExit(f'Missing arm64 iOS AccountHelpers object: {objects}')
+          PY
+      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: /diagnostic/iphoneos-core
+          threads: 2
+          output: ${{ runner.temp }}/evidence/sarif
+          upload: never
+          upload-database: false
+      - name: Stage the immutable diagnostic database before querying
+        env:
+          CODEQL: ${{ steps.codeql.outputs.codeql-path }}
+        run: bash scripts/stage-codeql-database.sh "$CODEQL" "$RUNNER_TEMP/core-db/swift" swift "$RUNNER_TEMP/evidence/swift-database.zip"
+      - name: Inspect callable ownership and data flow on each source span
+        env:
+          CODEQL: ${{ steps.codeql.outputs.codeql-path }}
+        run: |
+          set -euo pipefail
+          for query in swift-semantic-coverage qualify-spans; do
+            "$CODEQL" query run ".github/codeql/$query.ql" --database="$RUNNER_TEMP/core-db/swift" --threads=2 --ram=2048 --output="$RUNNER_TEMP/$query.bqrs"
+            "$CODEQL" bqrs decode "$RUNNER_TEMP/$query.bqrs" --format=csv --output="$RUNNER_TEMP/evidence/$query.csv"
+          done
+          cat "$RUNNER_TEMP/evidence/swift-semantic-coverage.csv"
+      - name: Retain this run's disposable diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: device-core-diagnostics
+          path: ${{ runner.temp }}/evidence
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: warn
