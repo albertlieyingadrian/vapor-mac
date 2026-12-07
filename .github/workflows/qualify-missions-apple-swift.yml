@@ -50,6 +50,7 @@ jobs:
           EXTERNAL_TOOLCHAINS_DIR="$registry" xcodebuild -onlyUsePackageVersionsFromResolvedFile -quiet -jobs 2 -project VaporIOS.xcodeproj \
             -scheme VaporIOS -configuration Debug -destination 'generic/platform=iOS' \
             -derivedDataPath "$RUNNER_TEMP/ios-build" ARCHS=arm64 CODE_SIGNING_ALLOWED=NO \
+            SWIFT_ENABLE_EXPLICIT_MODULES=NO CLANG_ENABLE_EXPLICIT_MODULES=NO \
             "TOOLCHAINS=$TOOLCHAINS \$(inherited)" "OTHER_SWIFT_FLAGS=\$(inherited) -j2" build
           app="$RUNNER_TEMP/ios-build/Build/Products/Debug-iphoneos/Vapor.app"
           test "$(xcrun lipo -archs "$app/Vapor")" = arm64
