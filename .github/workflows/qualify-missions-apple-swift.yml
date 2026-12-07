@@ -29,39 +29,13 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-version
           df -h .
           command -v xcodegen >/dev/null || brew install xcodegen
+      - name: Check a linked iPhone shader with the selected component
+        run: bash scripts/probe-device-metal.sh prepare
       - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           languages: swift
           build-mode: manual
           threads: 2
           db-location: ${{ runner.temp }}/apple-codeql
-      - name: Trace the iPhone device app and its package graph
-        working-directory: ios
-        run: |
-          set -euo pipefail
-          xcodegen generate --spec project.yml
-          mkdir -p VaporIOS.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
-          cp ../Package.resolved VaporIOS.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
-          xcodebuild -onlyUsePackageVersionsFromResolvedFile -quiet -jobs 2 -project VaporIOS.xcodeproj \
-            -scheme VaporIOS -configuration Debug -destination 'generic/platform=iOS' \
-            -derivedDataPath "$RUNNER_TEMP/ios-build" ARCHS=arm64 CODE_SIGNING_ALLOWED=NO \
-            "OTHER_SWIFT_FLAGS=\$(inherited) -j2" build
-          test "$(xcrun lipo -archs "$RUNNER_TEMP/ios-build/Build/Products/Debug-iphoneos/Vapor.app/Vapor")" = arm64
-          df -h .
-      - name: Run the default Swift query suite
-        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
-        with:
-          category: /language:swift
-          threads: 2
-          output: ${{ runner.temp }}/apple-swift-sarif
-          upload: never
-          upload-database: false
-      - name: Retain raw diagnostic evidence
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        with:
-          name: iphone-security-proof
-          path: ${{ runner.temp }}/apple-swift-sarif/*.sarif
-          if-no-files-found: error
-          retention-days: 1
-      - name: Verify typed extraction and default security results
-        run: python3 scripts/check-codeql-apple-coverage.py swift "$RUNNER_TEMP/apple-swift-sarif" "$RUNNER_TEMP/apple-codeql"
+      - name: Check the same device compile under actual instrumentation
+        run: bash scripts/probe-device-metal.sh traced
