@@ -285,7 +285,7 @@ public enum AccountDisplayFormatter {
 public enum LocalDaemonDiscovery {
     /// The `vapor`/`vapord` release this app installs. Its tag is immutable, so the
     /// installer script and the checksummed archive it fetches can't change under users.
-    public static let pinnedRelease = "v0.7.0"
+    public static let pinnedRelease = "v0.7.2"
     public static let installCommand = "curl -fsSL https://raw.githubusercontent.com/vaportown/vapor/\(pinnedRelease)/scripts/install.sh | VAPOR_VERSION=\(pinnedRelease) sh"
 
     public static func needsAccountDiscoveryUpdate(_ version: String?) -> Bool {
