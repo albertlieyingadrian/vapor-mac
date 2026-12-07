@@ -1,0 +1,30 @@
+name: Qualify traced SwiftBuild product identity
+on:
+  push:
+    branches: [qualify/mission-native-traced-arch]
+permissions:
+  contents: read
+jobs:
+  probe:
+    name: Link and inspect a traced Mac Swift package
+    runs-on: macos-26 # cost-lint: native-surface
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Record selected Apple toolchain
+        run: |
+          set -euo pipefail
+          source scripts/apple-toolchain.sh
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          echo "TOOLCHAINS=${TOOLCHAINS:-}" >> "$GITHUB_ENV"
+          xcrun swift --version
+          uname -m
+      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: swift
+          build-mode: manual
+          threads: 2
+      - name: Compare implicit and explicitly targeted Mach-O results
+        run: bash scripts/qualify-mac-traced-arch.sh
