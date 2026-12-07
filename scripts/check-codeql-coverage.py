@@ -45,7 +45,7 @@ def read_results(language, sarif, root):
 def compiled_package_sources(root, builds):
     pins = {pin['identity']: pin['state']['revision'] for pin in json.loads((root / 'Package.resolved').read_text())['pins']}
     checkouts = root / '.build/checkouts'
-    packages = set()
+    packages = {}
     sources = set()
     for build in builds:
         inputs = set()
@@ -60,16 +60,19 @@ def compiled_package_sources(root, builds):
                 if not path.is_relative_to(checkouts):
                     raise ValueError(f'Compiled dependency outside the scanned checkout: {path}')
                 package = path.relative_to(checkouts).parts[0]
-                packages.add(package)
+                packages.setdefault(package, set()).add(path.relative_to(checkouts / package).as_posix())
                 inputs.add(path.relative_to(root).as_posix())
         if not inputs:
             raise ValueError(f'No compiled package Swift inputs in {build}')
         sources.update(inputs)
-    for package in sorted(packages):
+    for package, files in sorted(packages.items()):
         checkout = checkouts / package
         revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=checkout, text=True).strip()
         if revision != pins.get(package.lower()):
             raise ValueError(f'Compiled package differs from Package.resolved: {package} at {revision}')
+        tracked = subprocess.check_output(['git', 'ls-tree', '-r', '-z', '--name-only', 'HEAD'], cwd=checkout).decode().split('\0')
+        if untracked := files - set(tracked):
+            raise ValueError(f'Compiled package inputs absent from its locked tree: {package}: {sorted(untracked)}')
         subprocess.run(['git', 'diff', '--quiet', 'HEAD', '--'], cwd=checkout, check=True)
     return sources
 

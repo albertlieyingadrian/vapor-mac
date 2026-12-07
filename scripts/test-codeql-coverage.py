@@ -95,6 +95,13 @@ class AppleCoverageTests(unittest.TestCase):
         self.locations.append({'physicalLocation': {'artifactLocation': {'uri': next(iter(packages))}}})
         with contextlib.redirect_stdout(io.StringIO()):
             verify(self.run_data, self.root, self.root, packages)
+        untracked = package / 'Unexpected.swift'
+        untracked.write_text('struct Unexpected {}\n')
+        original_list = file_list.read_text()
+        file_list.write_text(original_list + str(untracked) + '\n')
+        with self.assertRaisesRegex(ValueError, 'absent from its locked tree'):
+            coverage['compiled_package_sources'](self.root, builds)
+        file_list.write_text(original_list)
         lock.write_text(json.dumps({'pins': []}))
         with self.assertRaisesRegex(ValueError, 'differs from Package.resolved'):
             coverage['compiled_package_sources'](self.root, builds)
