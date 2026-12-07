@@ -4,7 +4,7 @@ on:
     branches: [qualify/mission-device-core-control-flow]
 concurrency:
   group: device-core-diagnostic-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 permissions:
   contents: read
 jobs:
