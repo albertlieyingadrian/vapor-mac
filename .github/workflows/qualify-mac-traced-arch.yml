@@ -7,7 +7,7 @@ permissions:
 jobs:
   probe:
     name: Link and inspect a traced Mac Swift package
-    runs-on: macos-26 # cost-lint: native-surface
+    runs-on: macos-26-intel # cost-lint: native-surface
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -32,7 +32,7 @@ jobs:
           echo "VAPOR_CODEQL_METAL_BIN=$metal_bin" >> "$GITHUB_ENV"
           xcrun xcodebuild -showComponent MetalToolchain -json > "$RUNNER_TEMP/metal-component.json"
           xcrun swift --version
-          uname -m
+          test "$(uname -m)" = x86_64
       - name: Resolve the package manifest with the native Apple build service
         working-directory: qualification/mac-package
         run: |
