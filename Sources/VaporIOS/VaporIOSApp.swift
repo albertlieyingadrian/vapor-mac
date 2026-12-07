@@ -85,8 +85,8 @@ struct VaporIOSApp: App {
                 switch store.selectedTab {
                 case .tasks:
                     #if DEBUG
-                    if store.isPreview, let scenario = IOSPreviewScenario.current, [.missionDetail, .missionRecovery].contains(scenario) {
-                        MissionJourneyView(scenario == .missionDetail ? .detail : .recovery) { valid in IOSPreview.writeCheckpoint(store, missionReady: valid) }
+                    if store.isPreview, let scene = IOSPreviewScenario.current?.missionScene {
+                        MissionJourneyView(scene) { valid in IOSPreview.writeCheckpoint(store, missionReady: valid) }
                     } else { IOSTasksView(store: store) }
                     #else
                     IOSTasksView(store: store)

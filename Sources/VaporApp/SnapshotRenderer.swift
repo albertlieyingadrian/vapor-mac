@@ -468,7 +468,10 @@ enum SnapshotRenderer {
             writtenPaths.append(fileURL.path)
         }
         #if DEBUG
-        for (file, scene) in [("50-mission-detail.png", MissionJourneyView.Scene.detail), ("51-mission-retry.png", .recovery)] {
+        let missionScenes: [(String, MissionJourneyView.Scene)] = [
+            ("50-mission-detail.png", .detail), ("51-mission-retry.png", .recovery), ("53-mission-pool-update.png", .poolUpdate),
+        ]
+        for (file, scene) in missionScenes {
             let url = dirURL.appendingPathComponent(file)
             try renderPNG(view: MissionJourneyView(scene).preferredColorScheme(.dark), to: url, size: NSSize(width: 420, height: 680))
             writtenPaths.append(url.path)

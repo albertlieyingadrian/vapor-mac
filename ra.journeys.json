@@ -490,6 +490,11 @@
           "action": "Return to the same Mission after the host disconnects before acknowledging Pause.",
           "expect": "The pending change offers Retry the same change. The last confirmed ledger revision stays visible.",
           "image": "13-ios-mission-recovery.png"
+        },
+        {
+          "action": "Choose View shares on the phone while the selected Mac runs Vapor 0.7.0.",
+          "expect": "The Mission stays open. The notice names the required host update and both commands you can run on the Mac. Earlier allocation weights are cleared.",
+          "image": "14-ios-mission-pool-update.png"
         }
       ],
       "run": [
@@ -524,6 +529,11 @@
           "action": "Return to the same Mission after the host disconnects before acknowledging Pause.",
           "expect": "The pending change offers Retry the same change. The last confirmed ledger revision stays visible.",
           "image": "51-mission-retry.png"
+        },
+        {
+          "action": "Choose View shares on a paired Mac Studio that runs Vapor 0.7.0.",
+          "expect": "The Mission stays open. The notice names the required host update and both commands you can run on Mac Studio. Earlier allocation weights are cleared.",
+          "image": "53-mission-pool-update.png"
         }
       ],
       "run": [
