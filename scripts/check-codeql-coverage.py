@@ -2,6 +2,7 @@
 import argparse
 import json
 from pathlib import Path
+import shlex
 import subprocess
 from urllib.parse import unquote, urlsplit
 from zipfile import ZipFile
@@ -28,6 +29,8 @@ def read_results(language, sarif, root):
     [run] = json.loads(sarif_path.read_text())['runs']
     if run['tool']['driver']['name'] != 'CodeQL':
         raise ValueError('Expected CodeQL results')
+    if language == 'swift' and 'incrementalMode' in run.get('properties', {}):
+        raise ValueError('Expected a full Swift security analysis')
     if not run['invocations'] or not all(i.get('executionSuccessful') is True for i in run['invocations']):
         raise ValueError(f'Unsuccessful {language} security query invocation')
     rules = {rule['id'] for tool in (run['tool']['driver'], *run['tool'].get('extensions', []))
@@ -39,12 +42,45 @@ def read_results(language, sarif, root):
     return run
 
 
-def verify_swift(run, database, root):
+def compiled_package_sources(root, builds):
+    pins = {pin['identity']: pin['state']['revision'] for pin in json.loads((root / 'Package.resolved').read_text())['pins']}
+    checkouts = root / '.build/checkouts'
+    packages = set()
+    sources = set()
+    for build in builds:
+        inputs = set()
+        for file_list in (build / 'Build/Intermediates.noindex').rglob('*.SwiftFileList'):
+            for line in file_list.read_text().splitlines():
+                if not line:
+                    continue
+                [argument] = shlex.split(line)
+                path = Path(argument).resolve()
+                if 'checkouts' not in path.parts or path.suffix != '.swift':
+                    continue
+                if not path.is_relative_to(checkouts):
+                    raise ValueError(f'Compiled dependency outside the scanned checkout: {path}')
+                package = path.relative_to(checkouts).parts[0]
+                packages.add(package)
+                inputs.add(path.relative_to(root).as_posix())
+        if not inputs:
+            raise ValueError(f'No compiled package Swift inputs in {build}')
+        sources.update(inputs)
+    for package in sorted(packages):
+        checkout = checkouts / package
+        revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=checkout, text=True).strip()
+        if revision != pins.get(package.lower()):
+            raise ValueError(f'Compiled package differs from Package.resolved: {package} at {revision}')
+        subprocess.run(['git', 'diff', '--quiet', 'HEAD', '--'], cwd=checkout, check=True)
+    return sources
+
+
+def verify_swift(run, database, root, packages=()):
     tracked = subprocess.check_output(['git', 'ls-files', '-z', 'Sources', 'Vendor'], cwd=root).decode().split('\0')
     expected = {name for name in tracked if name.endswith('.swift')}
     for product in ('VaporApp', 'VaporIOS'):
         if not any(name.startswith(f'Sources/{product}/') for name in expected):
             raise ValueError(f'No tracked Swift sources for {product}')
+    expected.update(packages)
 
     [archive_path] = database.rglob('src.zip')
     archived = set()
@@ -77,8 +113,12 @@ def verify_swift(run, database, root):
         raise ValueError(f'{len(extraction_errors)} Swift extraction error(s): {json.dumps(extraction_errors[:8])}')
     if missing := expected - extracted:
         raise ValueError(f'Swift sources missing typed extraction: {sorted(missing)}')
-    for group in sorted({Path(name).parts[:2] for name in expected}):
-        count = sum(Path(name).parts[:2] == group for name in extracted)
+    def group_for(name):
+        parts = Path(name).parts
+        return parts[:3] if parts[0] == '.build' else parts[:2]
+
+    for group in sorted({group_for(name) for name in expected}):
+        count = sum(group_for(name) == group for name in extracted)
         print(f'{"/".join(group)}: {count} byte-matched, typed Swift sources')
 
 
@@ -87,10 +127,11 @@ if __name__ == '__main__':
     parser.add_argument('language', choices=['python', 'swift'])
     parser.add_argument('sarif', type=Path)
     parser.add_argument('database', type=Path, nargs='?')
+    parser.add_argument('--package-builds', type=Path, nargs=2, metavar=('MAC_BUILD', 'IPHONE_BUILD'))
     args = parser.parse_args()
     root = Path.cwd().resolve()
     run = read_results(args.language, args.sarif, root)
     if args.language == 'swift':
-        if args.database is None:
-            parser.error('Swift verification requires its traced database')
-        verify_swift(run, args.database, root)
+        if args.database is None or not args.package_builds:
+            parser.error('Swift verification requires its traced database and both native package builds')
+        verify_swift(run, args.database, root, compiled_package_sources(root, args.package_builds))

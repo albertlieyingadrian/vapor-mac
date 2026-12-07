@@ -38,6 +38,8 @@ For a scan failure, inspect the compile and extraction steps before retrying. A 
 
 The security build uses the standard Intel Mac runner and cross-compiles both products for arm64. Xcode builds the same Mac package scheme and the iPhone project with implicit modules so the extractor can compile imports with its own Clang. The Mac check inspects the actual Swift driver invocations. Both builds register the selected Apple Metal toolchain with Xcode's build service. The product check prints the executable path, Mach-O architecture, platform and bundled shader size for each app.
 
+Resolve both Apple targets into the workspace’s `.build/checkouts` directory. GitHub uses these repository-relative paths to track dependency findings across releases. The coverage check reads both Xcode builds’ Swift file lists, verifies the package revisions against `Package.resolved`, and checks the archived bytes and typed extraction for the compiled dependency sources.
+
 ## Architecture and Linux-first CI
 
 - **`VaporMacCore`** (`Sources/VaporMacCore/`) is UI-free and Linux-compatible. On Apple platforms the Rust SDK owns live connections, shared projections and the durable paired replica. All wire models, reducers, formatters, discovery helpers, and `FlightRecorder` live here and are tested on Linux CI (`swift test --filter VaporMacCoreTests`) alongside `budgets.json` latency and duration gates.

@@ -1,6 +1,7 @@
 """Exercise admission of typed Swift files and rejection of ambiguous extraction results."""
 import contextlib
 import io
+import json
 from pathlib import Path
 import runpy
 import subprocess
@@ -9,7 +10,8 @@ import unittest
 from zipfile import ZipFile
 
 
-verify = runpy.run_path(str(Path(__file__).with_name('check-codeql-coverage.py')))['verify_swift']
+coverage = runpy.run_path(str(Path(__file__).with_name('check-codeql-coverage.py')))
+verify = coverage['verify_swift']
 
 
 class AppleCoverageTests(unittest.TestCase):
@@ -49,10 +51,59 @@ class AppleCoverageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'missing typed extraction'):
             verify(self.run_data, self.root, self.root)
 
+    def test_dependency_analysis_on_pull_requests_covers_unchanged_code(self):
+        workflow = Path(__file__).resolve().parents[1] / '.github/workflows/code-security.yml'
+        swift_job = workflow.read_text().split('\n  swift:\n', 1)[1].split('\n    steps:\n', 1)[0]
+        self.assertIn('\n      CODEQL_ACTION_DIFF_INFORMED_QUERIES: "false"\n', swift_job + '\n')
+        report = {'runs': [{'tool': {'driver': {'name': 'CodeQL'}}, 'properties': {'incrementalMode': 'diff-informed'}}]}
+        (self.root / 'swift.sarif').write_text(json.dumps(report))
+        with self.assertRaisesRegex(ValueError, 'full Swift security analysis'):
+            coverage['read_results']('swift', self.root, self.root)
+
     def test_archived_source_must_equal_checkout(self):
         (self.root / self.sources[-1]).write_text('import Foundation\n// changed\n')
         with self.assertRaisesRegex(ValueError, 'differs from checkout'):
             verify(self.run_data, self.root, self.root)
+
+    def test_both_products_compile_the_scanned_locked_dependency(self):
+        package = self.root / '.build/checkouts/Library'
+        package.mkdir(parents=True)
+        source = package / 'Hub cache.swift'
+        source.write_text('struct Hub {}\n')
+        subprocess.run(['git', 'init', '-q'], cwd=package, check=True)
+        subprocess.run(['git', 'add', source.name], cwd=package, check=True)
+        subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test',
+                        'commit', '-qm', 'Fixture'], cwd=package, check=True)
+        revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=package, text=True).strip()
+        pin = {'identity': 'library', 'state': {'revision': revision}}
+        lock = self.root / 'Package.resolved'
+        lock.write_text(json.dumps({'pins': [pin]}))
+        builds = [self.root / 'mac', self.root / 'iphone']
+        for build in builds:
+            directory = build / 'Build/Intermediates.noindex'
+            directory.mkdir(parents=True)
+            file_list = directory / 'Library.SwiftFileList'
+            file_list.write_text(str(source).replace(' ', '\\ ') + '\n')
+        packages = coverage['compiled_package_sources'](self.root, builds)
+        self.assertEqual(packages, {'.build/checkouts/Library/Hub cache.swift'})
+        with self.assertRaisesRegex(ValueError, 'missing from database'):
+            verify(self.run_data, self.root, self.root, packages)
+        with ZipFile(self.root / 'src.zip', 'a') as archive:
+            archive.write(source, source.as_posix().lstrip('/'))
+        with self.assertRaisesRegex(ValueError, 'missing typed extraction'):
+            verify(self.run_data, self.root, self.root, packages)
+        self.locations.append({'physicalLocation': {'artifactLocation': {'uri': next(iter(packages))}}})
+        with contextlib.redirect_stdout(io.StringIO()):
+            verify(self.run_data, self.root, self.root, packages)
+        lock.write_text(json.dumps({'pins': []}))
+        with self.assertRaisesRegex(ValueError, 'differs from Package.resolved'):
+            coverage['compiled_package_sources'](self.root, builds)
+        file_list.write_text('/runner/_temp/SourcePackages/checkouts/Library/Hub.swift\n')
+        with self.assertRaisesRegex(ValueError, 'outside the scanned checkout'):
+            coverage['compiled_package_sources'](self.root, builds)
+        file_list.write_text('')
+        with self.assertRaisesRegex(ValueError, 'No compiled package'):
+            coverage['compiled_package_sources'](self.root, builds)
 
 
 class MacDriverTests(unittest.TestCase):
