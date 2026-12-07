@@ -185,8 +185,8 @@ if [[ -d "$RES_SRC/Fonts" ]]; then
   done
 fi
 # SwiftPM may nest resource bundles in the built tool's resources directory.
-# FluidAudio is built with its speech-synthesis trait disabled.
-# Its G2P lexicon is absent from the transcription-only product.
+# The ASR-only FluidAudio dependency disables its TTS trait and G2P lexicon.
+# The Hub bundle has tokenizer defaults and Crypto ships its Apple privacy manifest.
 PRODUCT_DIR="$(dirname "$BINARY_PATH")"
 for bundle in VaporMac_VaporApp VaporMac_VaporML VaporMac_BonsaiEngine VaporMac_ClefFlash VaporMac_WhistleEngine swift-transformers_Hub swift-crypto_Crypto; do
   source_bundle="$PRODUCT_DIR/$bundle.bundle"
