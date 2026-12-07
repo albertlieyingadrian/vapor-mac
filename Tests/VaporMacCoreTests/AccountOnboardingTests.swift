@@ -86,6 +86,7 @@ final class AccountOnboardingTests: XCTestCase {
         XCTAssertTrue(LocalDaemonDiscovery.needsAccountDiscoveryUpdate("0.6.4"))
         XCTAssertTrue(LocalDaemonDiscovery.needsAccountDiscoveryUpdate("0.6.5"))
         XCTAssertTrue(LocalDaemonDiscovery.needsAccountDiscoveryUpdate("0.6.6"))
+        XCTAssertTrue(LocalDaemonDiscovery.needsAccountDiscoveryUpdate("0.6.7-beta.1"))
         XCTAssertTrue(LocalDaemonDiscovery.needsAccountDiscoveryUpdate("0.6.7"))
         XCTAssertTrue(LocalDaemonDiscovery.needsAccountDiscoveryUpdate("0.6.12"))
         XCTAssertTrue(LocalDaemonDiscovery.needsAccountDiscoveryUpdate("0.7.0-beta.1"))
