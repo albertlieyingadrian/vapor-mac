@@ -136,7 +136,7 @@ The visible scroll timing test uses 100 synthetic sessions in the real compact M
 
 ## Rust SDK parity
 
-Apple builds resolve the immutable Rust XCFramework pinned by `Resources/Builtins/app-core-release.json`. Run `python3 scripts/check-app-core-sdk.py --release` after any pin update to check the generated Swift bindings, surface tokens and redistributable notices against the same GitHub release.
+Apple builds resolve the immutable Rust XCFramework declared in `Package.swift`. When updating the SDK, change its URL and checksum in the manifest and its release record in `Resources/Builtins/app-core-release.json`. Run `python3 scripts/check-app-core-sdk.py --release` to verify both pins, generated Swift bindings, surface tokens, and notices against the same GitHub release.
 
 ## Mission journeys
 

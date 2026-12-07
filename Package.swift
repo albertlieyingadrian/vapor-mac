@@ -1,8 +1,5 @@
 // swift-tools-version: 6.2
 import PackageDescription
-#if os(macOS)
-import Foundation
-#endif
 
 var dependencies: [Package.Dependency] = []
 var products: [Product] = [
@@ -11,17 +8,11 @@ var products: [Product] = [
 var coreDependencies: [Target.Dependency] = []
 var nativeFrameworks: [Target] = []
 #if os(macOS)
-struct AppCoreRelease: Decodable {
-    let tag: String
-    let archive_sha256: String
-}
-let packageRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-let releaseFile = packageRoot.appendingPathComponent("Resources/Builtins/app-core-release.json")
-let appCoreRelease = try JSONDecoder().decode(AppCoreRelease.self, from: Data(contentsOf: releaseFile))
+// SwiftPM caches manifest evaluation without tracking files read by the manifest.
 nativeFrameworks = [
     .binaryTarget(name: "CVaporAppCore",
-                  url: "https://github.com/vaportown/vapor/releases/download/" + appCoreRelease.tag + "/VaporAppCore.xcframework.zip",
-                  checksum: appCoreRelease.archive_sha256),
+                  url: "https://github.com/vaportown/vapor/releases/download/v0.6.4/VaporAppCore.xcframework.zip",
+                  checksum: "bf2691ca45c7571742b745dd48b2dfb21281b1ad2b4787293db2e959e025fb12"),
     .target(name: "VaporCoreBindings", dependencies: ["CVaporAppCore"], linkerSettings: [.linkedLibrary("sqlite3")])
 ]
 coreDependencies.append("VaporCoreBindings")
