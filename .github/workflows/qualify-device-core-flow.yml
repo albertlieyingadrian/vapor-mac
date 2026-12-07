@@ -81,12 +81,35 @@ jobs:
         env:
           CODEQL: ${{ steps.codeql.outputs.codeql-path }}
         run: bash scripts/stage-codeql-database.sh "$CODEQL" "$RUNNER_TEMP/core-db/swift" swift "$RUNNER_TEMP/evidence/swift-database.zip"
+      - name: Record the actual compiler invocations for the account module
+        run: |
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          import json, os, re, shlex
+          temp = Path(os.environ['RUNNER_TEMP'])
+          rows = []
+          logs = temp/'core-db/swift/log/swift/extractor'
+          for log in sorted(logs.glob('*.log')):
+              for line in log.open(errors='replace'):
+                  match = re.search(r'calling extractor with arguments "(.*)"', line)
+                  if not match or '/Sources/VaporMacCore/AccountHelpers.swift' not in match[1]:
+                      continue
+                  args = shlex.split(match[1])
+                  fields = {flag: args[args.index(flag)+1] for flag in ('-module-name','-target') if flag in args}
+                  switches = [flag for flag in args if flag in ('-c','-emit-module','-O','-Onone','-g') or flag.startswith('-experimental-skip-')]
+                  primaries = [Path(args[i+1]).name for i, flag in enumerate(args[:-1]) if flag == '-primary-file']
+                  rows.append({'module': fields, 'switches': switches, 'primaries': primaries})
+          if not rows:
+              raise SystemExit(f'No actual AccountHelpers extractor invocation in {logs}')
+          print(json.dumps(rows))
+          (temp/'evidence/core-extractor-jobs.json').write_text(json.dumps(rows,indent=2))
+          PYTHON
       - name: Inspect callable ownership and data flow on each source span
         env:
           CODEQL: ${{ steps.codeql.outputs.codeql-path }}
         run: |
           set -euo pipefail
-          for query in swift-semantic-coverage qualify-spans; do
+          for query in swift-semantic-coverage qualify-spans qualify-direct-spans; do
             "$CODEQL" query run ".github/codeql/$query.ql" --database="$RUNNER_TEMP/core-db/swift" --threads=2 --ram=2048 --output="$RUNNER_TEMP/$query.bqrs"
             "$CODEQL" bqrs decode "$RUNNER_TEMP/$query.bqrs" --format=csv --output="$RUNNER_TEMP/evidence/$query.csv"
           done
