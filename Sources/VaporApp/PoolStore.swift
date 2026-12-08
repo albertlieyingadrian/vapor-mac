@@ -72,6 +72,11 @@ final class PoolStore {
     var shouldFocusPrompt = false
     var isInlineAddExpanded = false
     var nowSecs: UInt64 = UInt64(Date().timeIntervalSince1970)
+    @ObservationIgnored private var reminders = NeedsYouReminders()
+    @ObservationIgnored private var reminderTask: Task<Void, Never>?
+    /// Needs-you notifications left in Notification Center by an earlier run are cleared once,
+    /// when the first session list arrives.
+    @ObservationIgnored private var clearedEarlierNotifications = false
     var isBusy = false
     var isSyncingUsage = false
     var errorMessage: String? {
@@ -171,6 +176,9 @@ final class PoolStore {
 
     private func surfaceVisibilityChanged(opened: Bool) {
         if opened {
+            // The person is looking at Vapor: the sessions that need them are on screen and
+            // in the badge, so stop reminding about the ones already notified.
+            reminders.markSeen()
             nowSecs = UInt64(Date().timeIntervalSince1970)
             startTickTimer()
             if case .connected = state.connection {
@@ -929,7 +937,13 @@ final class PoolStore {
                 UserDefaults.standard.set(true, forKey: discoveryDefaultsKey)
             }
         }
-        if notificationsEnabled { for intent in result.intents { NotificationManager.shared.post(intent) } }
+        deliver(result.intents)
+        if result.confirmedTasks, state.hasInitialSnapshot, !clearedEarlierNotifications {
+            clearedEarlierNotifications = true
+            NotificationManager.shared.withdrawNeedsYou(
+                except: Set(state.needsYouTasks.map(NeedsYouReminders.identifier(for:)))
+            )
+        }
         notifyBadgeIfNeeded()
     }
 
@@ -2268,6 +2282,58 @@ final class PoolStore {
     private func stopTickTimer() {
         tickTask?.cancel()
         tickTask = nil
+    }
+
+    // MARK: - Needs-you notifications that stay
+
+    /// Posts the reducer's notifications, then withdraws the ones whose request was
+    /// answered on any path and keeps the reminder clock running while any are open.
+    private func deliver(_ intents: [NotificationIntent]) {
+        let needsYou = state.needsYouTasks
+        let changes = reminders.reconcile(needsYou: needsYou)
+        NotificationManager.shared.withdraw(changes.withdraw)
+        guard notificationsEnabled else { return }
+        let now = UInt64(Date().timeIntervalSince1970)
+        var posted = Set<String>()
+        for intent in intents {
+            NotificationManager.shared.post(intent)
+            posted.insert(intent.identifier)
+            if intent.category == NotificationPolicy.needsYouCategory,
+               let task = needsYou.first(where: { NeedsYouReminders.identifier(for: $0) == intent.identifier }) {
+                reminders.posted(intent, sinceSecs: task.attention?.sinceSecs ?? 0, nowSecs: now)
+            }
+        }
+        // A new request under an open notification, held back by the reducer's cooldown:
+        // replace the banner so it shows what is asked now.
+        for task in changes.refresh {
+            let intent = NotificationPolicy.needsYouIntent(task: task, approval: state.escalatedApproval(for: task))
+            guard !posted.contains(intent.identifier) else { continue }
+            NotificationManager.shared.post(intent)
+            reminders.posted(intent, sinceSecs: task.attention?.sinceSecs ?? 0, nowSecs: now)
+        }
+        // macOS shows no banner while the panel is open, and the person is looking at it.
+        if isPopoverOpen { reminders.markSeen() }
+        if reminders.open.isEmpty {
+            reminderTask?.cancel()
+            reminderTask = nil
+        } else if reminderTask == nil {
+            reminderTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(60))
+                    guard let self, !Task.isCancelled else { return }
+                    self.remindIfDue()
+                }
+            }
+        }
+    }
+
+    private func remindIfDue() {
+        guard notificationsEnabled else { return }
+        let now = UInt64(Date().timeIntervalSince1970)
+        let state = self.state
+        for intent in reminders.due(needsYou: state.needsYouTasks, nowSecs: now, approval: { state.escalatedApproval(for: $0) }) {
+            NotificationManager.shared.post(intent)
+        }
     }
 
     private func notifyBadgeIfNeeded() {
