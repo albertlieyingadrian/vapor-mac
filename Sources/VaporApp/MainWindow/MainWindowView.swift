@@ -3,7 +3,8 @@ import SwiftUI
 import VaporMacCore
 import VaporUI
 
-/// The main window: two-column split (`Regular >= 620pt`) or single-column stack (`Compact < 620pt == iOS`).
+/// The main window: the session grid, with the session panel (or another pane) on the right
+/// when one is open (`Regular >= 620pt`), or a single-column stack (`Compact < 620pt == iOS`).
 struct MainWindowView: View {
     @Bindable var store: PoolStore
     @Bindable var model: MainWindowModel
@@ -11,6 +12,8 @@ struct MainWindowView: View {
     let canCheckForUpdates: Bool
     let onCheckForUpdates: () -> Void
     let onQuit: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         GeometryReader { geo in
@@ -32,13 +35,15 @@ struct MainWindowView: View {
                 } else if viewport == .compact {
                     compactLayout
                 } else {
-                    regularLayout
+                    regularLayout(width: geo.size.width)
                 }
 
                 VaporMenuOverlayHost(coordinator: overlayCoordinator)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
             .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+            .onAppear { model.compactLayout = viewport == .compact }
+            .onChange(of: viewport == .compact) { _, compact in model.compactLayout = compact }
         }
         .coordinateSpace(name: "vaporPanel")
         .frame(
@@ -69,28 +74,48 @@ struct MainWindowView: View {
         }
     }
 
-    // MARK: - Regular (`>= 620pt`) Two-Column Split Layout
+    // MARK: - Regular (`>= 620pt`): the grid, and a panel on the right when one is open
 
-    private var regularLayout: some View {
-        HStack(spacing: 0) {
+    /// The right side shows a session, another pane, the composer when there are no
+    /// sessions, or recovery while offline. With none of those the grid fills the window.
+    private var showsPanel: Bool {
+        model.pane != .sessions || model.panelSelection != nil || !store.isConnected || store.state.filteredTasks.isEmpty
+    }
+
+    /// A session opens beside the grid in equal halves; other panes keep the grid to the
+    /// width of one column of cells.
+    private func gridWidth(_ width: CGFloat) -> CGFloat {
+        guard model.pane == .sessions, model.panelSelection != nil else { return MainWindowMetrics.sidebarWidth }
+        return max(MainWindowMetrics.sidebarWidth, (width / 2).rounded(.down))
+    }
+
+    private func regularLayout(width: CGFloat) -> some View {
+        let panel = showsPanel
+        return HStack(spacing: 0) {
             MainSidebarView(store: store, model: model, overlayCoordinator: overlayCoordinator)
-                .frame(width: MainWindowMetrics.sidebarWidth)
+                .frame(width: panel ? gridWidth(width) : width)
 
-            Rectangle()
-                .fill(VaporTheme.rule)
-                .frame(width: 0.5)
+            if panel {
+                Rectangle()
+                    .fill(VaporTheme.rule)
+                    .frame(width: 0.5)
 
-            VStack(spacing: 0) {
-                detailStrip
-                VaporHairline(subtle: true)
-                banners
-                detail
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                hintBar
+                VStack(spacing: 0) {
+                    detailStrip
+                    VaporHairline(subtle: true)
+                    banners
+                    detail
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    hintBar
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .background(VaporTheme.panelBg)
+                .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("vapor.panel")
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .background(VaporTheme.panelBg)
         }
+        .animation(reduceMotion ? nil : SessionListMotion.spring, value: panel)
     }
 
     // MARK: - Compact (`< 620pt`) Single-Column Stack (`Narrow Mac == iOS`)
@@ -156,7 +181,7 @@ struct MainWindowView: View {
             switch model.pane {
             case .sessions:
                 if store.isConnected, model.compactShowsDetail, let task = model.selectedTask(store) {
-                    Text(TaskPresentation.title(task))
+                    Text(store.marks.title(for: task))
                         .font(VaporFont.regular(12.5))
                         .foregroundStyle(VaporTheme.ink)
                         .lineLimit(1)
@@ -234,6 +259,7 @@ struct MainWindowView: View {
             switch tab {
             case .sessions:
                 model.compactShowsDetail = false
+                model.selection = nil
                 model.pane = .sessions
             case .pool: model.showPool()
             case .forum: model.showForum()
@@ -252,7 +278,7 @@ struct MainWindowView: View {
         HStack(spacing: 8) {
             switch model.pane {
             case .sessions:
-                if store.isConnected, let task = model.selectedTask(store) {
+                if store.isConnected, let task = model.panelTask(store) {
                     SessionHeaderView(task: task, store: store, model: model, overlayCoordinator: overlayCoordinator)
                 } else {
                     stripTitle(showsComposerInSessions ? "New session" : "Sessions")
@@ -346,7 +372,7 @@ struct MainWindowView: View {
         case .sessions:
             if !store.isConnected {
                 offline
-            } else if let task = model.selectedTask(store) {
+            } else if let task = model.panelTask(store) {
                 SessionDetailView(task: task, store: store, model: model)
             } else if store.state.filteredTasks.isEmpty {
                 NewSessionView(store: store, model: model, overlayCoordinator: overlayCoordinator)
@@ -384,15 +410,16 @@ struct MainWindowView: View {
             if showsComposerInSessions {
                 return [([.command, .text(",")], "Settings")]
             }
-            guard store.isConnected, model.selectedTask(store) != nil else {
+            guard store.isConnected, model.panelTask(store) != nil else {
                 return [([.command, .text("N")], "New session"), ([.command, .text("K")], "Filter")]
             }
             return [
-                ([.returnKey], "Open in Rex"),
-                ([.text("↑"), .text("↓")], "Browse"),
+                ([.shift, .command, .text("R")], "Open in Rex"),
+                ([.text("←"), .text("→")], "Browse"),
                 ([.command, .text("R")], "Rename"),
+                ([.command, .text("P")], "Pin"),
+                ([.text("esc")], "Close"),
                 ([.command, .text("N")], "New session"),
-                ([.command, .text("K")], "Filter"),
             ]
         case .newSession:
             return [([.text("esc")], "Back to sessions")]

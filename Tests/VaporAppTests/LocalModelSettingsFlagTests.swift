@@ -11,6 +11,7 @@ final class LocalModelSettingsFlagTests: XCTestCase {
         try body(defaults)
     }
 
+    // spec[verify settings.local-models.hidden]
     func testSettingsHideTheModelListByDefault() throws {
         try withDefaults { XCTAssertFalse(LocalModelSettings.showsInternalList(in: $0)) }
     }

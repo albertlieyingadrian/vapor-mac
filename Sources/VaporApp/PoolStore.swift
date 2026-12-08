@@ -58,6 +58,11 @@ final class PoolStore {
 
     var state = PoolState() {
         didSet {
+            // Marks made on this Mac record its host, so they never match another Mac's
+            // session with the same id. Only the local daemon says which host is this Mac.
+            if connectionMode.isLocalLoopback, state.hosts.count == 1, marks.localHostId != state.hosts[0].hostId {
+                marks.localHostId = state.hosts[0].hostId
+            }
             // A dispatched session can arrive by event or refresh before its HTTP reply:
             // link it to its queued row right away so the two never show side by side.
             // Free once dispatched sessions are done, and never reads `oldValue`, which
@@ -242,6 +247,11 @@ final class PoolStore {
         onOpenMainWindow?(pane, taskId)
     }
 
+    /// Pin, order, archive, the person's titles, and project colours, kept on this Mac.
+    @ObservationIgnored let marks: SessionMarksStore
+    /// A rename asked for from the menu bar, started once the main window shows the session.
+    @ObservationIgnored var pendingRename: String?
+
     private let session: URLSession
     private let openVerificationURL: (URL) -> Void
     let allowConnections: Bool
@@ -309,7 +319,7 @@ final class PoolStore {
          clearCloudToken: (() -> Void)? = nil, unlinkCloudHost: ((String, DaemonEndpoint) async throws -> Void)? = nil,
          findBrowserExecutable: (() -> String?)? = nil, startBrowserService: ((String) async throws -> Void)? = nil,
          installBrowser: (() throws -> Void)? = nil, connectionModeOverride: RelayConnectionMode? = nil,
-         localResetActions: LocalResetActions? = nil, locateRex: (() -> URL?)? = nil) {
+         localResetActions: LocalResetActions? = nil, locateRex: (() -> URL?)? = nil, marksURL: URL? = nil) {
         let env = environment ?? ProcessInfo.processInfo.environment
         let defaults = UserDefaults.standard
         let homeDir = NSHomeDirectory()
@@ -346,6 +356,9 @@ final class PoolStore {
             logURL = FlightRecorder.defaultLogFileURL(homeDirectory: homeDir)
         }
         self.recorder = FlightRecorder(logFileURL: logURL)
+        // The marks file is given by the one caller that runs the real app; every other
+        // store (renders, journeys, tests) keeps its marks in memory.
+        self.marks = SessionMarksStore(url: marksURL, recorder: self.recorder)
 
         if let envStatePath = env["VAPOR_MAC_STATE_PATH"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !envStatePath.isEmpty {
@@ -1251,19 +1264,6 @@ final class PoolStore {
         } catch {
             showNotice(VaporNotice(tone: .warning, message: error.localizedDescription))
             recorder.record(level: .warn, event: "\(event)_failed", detail: error.localizedDescription)
-        }
-    }
-
-    func dismissTask(_ task: TaskRecord) async {
-        let destination = client
-        await performBusyAction {
-            let resp = try await destination.dismissTask(id: task.id, hostId: task.hostId)
-            guard destination.mode == self.connectionMode, !Task.isCancelled else { return }
-            if resp.dismissed {
-                self.recordTaskMutation()
-                PoolReducer.removeDismissedTask(state: &self.state, taskId: task.id, hostId: task.hostId)
-                self.notifyBadgeIfNeeded()
-            }
         }
     }
 
