@@ -1,0 +1,1 @@
+- The remote import hint shows and copies `vapor harness import`, the current name of `vapor pool import`.

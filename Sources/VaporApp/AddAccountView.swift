@@ -247,10 +247,10 @@ struct RemoteAccountImportView: View {
                 .foregroundStyle(VaporTheme.inkMuted)
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 8) {
-                VaporMonoChip(text: "vapor pool import", tint: VaporTheme.inkMuted)
+                VaporMonoChip(text: "vapor harness import", tint: VaporTheme.inkMuted)
                 Button(copied ? "Copied" : "Copy command") {
                     NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString("vapor pool import", forType: .string)
+                    NSPasteboard.general.setString("vapor harness import", forType: .string)
                     copied = true
                 }
                 .buttonStyle(VaporActionButtonStyle(variant: .secondary, compact: true))
