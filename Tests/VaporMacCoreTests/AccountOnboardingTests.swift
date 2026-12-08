@@ -95,27 +95,83 @@ final class AccountOnboardingTests: XCTestCase {
         XCTAssertTrue(LocalDaemonDiscovery.needsAccountDiscoveryUpdate("0.7.2-beta.1"))
         XCTAssertTrue(LocalDaemonDiscovery.needsAccountDiscoveryUpdate("0.7.3-rc.1"))
         XCTAssertTrue(LocalDaemonDiscovery.needsAccountDiscoveryUpdate("0.7.4-rc.1"))
-        XCTAssertFalse(LocalDaemonDiscovery.needsAccountDiscoveryUpdate("0.7.5-rc.1"))
+        XCTAssertTrue(LocalDaemonDiscovery.needsAccountDiscoveryUpdate("0.7.5-rc.1"))
         for version in ["0.8.0-beta.1+test", "0.7.02", "0.7.2+..", "9007199254740992.0.0"] {
             XCTAssertFalse(LocalDaemonDiscovery.needsAccountDiscoveryUpdate(version), version)
             XCTAssertTrue(LocalDaemonDiscovery.updateMessage(for: version)?.contains("directly on this host") == true, version)
         }
-        XCTAssertFalse(LocalDaemonDiscovery.needsAccountDiscoveryUpdate("0.7.2"))
-        XCTAssertFalse(LocalDaemonDiscovery.needsAccountDiscoveryUpdate("0.7.3"))
-        XCTAssertFalse(LocalDaemonDiscovery.needsAccountDiscoveryUpdate("0.7.4"))
-        XCTAssertFalse(LocalDaemonDiscovery.needsAccountDiscoveryUpdate("0.7.2+build.1"))
-        XCTAssertNil(LocalDaemonDiscovery.updateMessage(for: "0.7.2+build.1"))
-        XCTAssertFalse(LocalDaemonDiscovery.needsAccountDiscoveryUpdate("0.7.12"))
+        for version in ["0.7.2", "0.7.2+build.1", "0.7.3", "0.7.4", "0.7.5", "0.7.6", "0.7.7-rc.1"] {
+            XCTAssertTrue(LocalDaemonDiscovery.needsAccountDiscoveryUpdate(version), version)
+            XCTAssertTrue(LocalDaemonDiscovery.updateMessage(for: version)?.contains("dispatch") == true, version)
+        }
+        for version in ["0.7.7", "0.7.7+build.1", "0.7.12"] {
+            XCTAssertFalse(LocalDaemonDiscovery.needsAccountDiscoveryUpdate(version), version)
+            XCTAssertNil(LocalDaemonDiscovery.updateMessage(for: version), version)
+        }
         XCTAssertEqual(LocalDaemonDiscovery.supportsAccountDiscovery("0.6.6"), true)
         XCTAssertTrue(LocalDaemonDiscovery.updateMessage(for: "0.6.7")?.contains("run Missions on this host") == true)
         XCTAssertTrue(LocalDaemonDiscovery.updateMessage(for: "0.7.0")?.contains("view shared fuel from a paired device") == true)
-        XCTAssertNil(LocalDaemonDiscovery.updateMessage(for: "0.7.2"))
         XCTAssertNil(LocalDaemonDiscovery.updateMessage(for: nil))
-        XCTAssertEqual(LocalDaemonDiscovery.installCommand, "curl -fsSL https://raw.githubusercontent.com/vaportown/vapor/v0.7.4/scripts/install.sh | VAPOR_VERSION=v0.7.4 sh")
+        XCTAssertEqual(LocalDaemonDiscovery.installCommand, "curl -fsSL https://raw.githubusercontent.com/vaportown/vapor/v0.7.7/scripts/install.sh | VAPOR_VERSION=v0.7.7 sh")
         let script = LocalDaemonDiscovery.installScript()
         XCTAssertTrue(script.contains("launchctl print"))
         XCTAssertFalse(script.contains("daemon restart"))
     }
+    func testUpdateCommandPreservesCurrentAndNewerStagedBinaries() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let destination = root.appendingPathComponent("custom destination")
+        let commands = root.appendingPathComponent("test commands")
+        try files.createDirectory(at: destination, withIntermediateDirectories: true)
+        try files.createDirectory(at: commands, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: root) }
+
+        func executable(_ path: URL, _ script: String) throws {
+            try Data(("#!/bin/sh\n" + script + "\n").utf8).write(to: path)
+            try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path.path)
+        }
+        let download = root.appendingPathComponent("downloaded")
+        try executable(commands.appendingPathComponent("curl"), #"touch "$HOME/downloaded""#)
+        func run(_ cli: String?, _ daemon: String?) throws -> (Int32, Bool) {
+            for (name, version) in [("vapor", cli), ("vapord", daemon)] {
+                let path = destination.appendingPathComponent(name)
+                if let version {
+                    try executable(path, #"test "$1" = --version && echo "\#(name) \#(version)""#)
+                } else if files.fileExists(atPath: path.path) {
+                    try files.removeItem(at: path)
+                }
+            }
+            if files.fileExists(atPath: download.path) { try files.removeItem(at: download) }
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = ["-ec", LocalDaemonDiscovery.updateCommand]
+            process.environment = ["HOME": root.path, "PATH": commands.path + ":/usr/bin:/bin",
+                                   "VAPOR_INSTALL_DIR": destination.path]
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            process.waitUntilExit()
+            return (process.terminationStatus, files.fileExists(atPath: download.path))
+        }
+        let pin = String(LocalDaemonDiscovery.pinnedRelease.dropFirst())
+        for (cli, daemon, fetch) in [(nil, nil, true), ("0.7.5", "0.7.5", true),
+                                     (pin + "-rc.1", pin, true), (pin, pin + "+build.1", false),
+                                     ("0.8.0-rc.1", "0.8.0-rc.1", false)] {
+            let result = try run(cli, daemon)
+            XCTAssertEqual(result.0, 0)
+            XCTAssertEqual(result.1, fetch)
+        }
+        for (cli, daemon) in [("unrecognized", nil), ("0.8.0-rc.1", "0.7.5"), (nil, "0.8.0"),
+                              ("0.8.0", pin), ("0.8.0", "0.9.0")] {
+            let result = try run(cli, daemon)
+            XCTAssertNotEqual(result.0, 0)
+            XCTAssertFalse(result.1)
+        }
+        let update = LocalDaemonDiscovery.installScript(updating: true)
+        XCTAssertTrue(update.contains(LocalDaemonDiscovery.updateCommand))
+        XCTAssertFalse(update.contains("daemon install"))
+    }
+
     func testLoginRejectsExistingAndSymlinkedHomesAndRequiresItsOwnVerifiedReceipt() throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
