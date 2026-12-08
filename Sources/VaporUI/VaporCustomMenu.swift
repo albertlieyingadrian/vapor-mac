@@ -98,11 +98,26 @@ public struct VaporMenuSearch {
     }
 }
 
-/// Root-level coordinator for custom floating selectors and action menus on macOS and iOS.
+/// A hover card or tooltip drawn on the root overlay layer, above every pane and scroll
+/// view, so nothing can clip or cover it.
+public struct VaporHoverCardPresentation {
+    public let id: String
+    /// The hovered view's frame in the `vaporPanel` coordinate space.
+    public let anchorRect: CGRect
+    public let prefersAbove: Bool
+    public let content: AnyView
+}
+
+/// Root-level coordinator for custom floating selectors, action menus and hover cards on
+/// macOS and iOS. Everything that floats goes through here: a floating view drawn inside
+/// its own pane is clipped by scroll views and covered by later siblings.
 @MainActor
 @Observable
 public final class VaporOverlayCoordinator {
     public var activeMenu: VaporMenuPresentation?
+    public private(set) var hoverCard: VaporHoverCardPresentation?
+    /// The overlay host's own view, so hover anchors can be measured against it directly.
+    @ObservationIgnored public let hostHandle = VaporViewHandle()
     public var keyboardContextMenuID: String?
     public var highlightedIndex: Int?
     public var query: String = "" {
@@ -176,8 +191,22 @@ public final class VaporOverlayCoordinator {
         highlightedIndex = items.firstIndex(where: \.isSelected) ?? (items.isEmpty ? nil : 0)
     }
 
+    public func showHoverCard(id: String, anchorRect: CGRect, prefersAbove: Bool, content: AnyView) {
+        hoverCard = VaporHoverCardPresentation(
+            id: id, anchorRect: anchorRect, prefersAbove: prefersAbove, content: content
+        )
+    }
+
+    /// Hides the card only if it is still this one: the pointer may already be on the next.
+    public func hideHoverCard(id: String) {
+        if hoverCard?.id == id {
+            hoverCard = nil
+        }
+    }
+
     public func dismiss() {
         let hadSearch = activeMenu?.search != nil
+        hoverCard = nil
         activeMenu = nil
         highlightedIndex = nil
         visibleItems = []
@@ -492,6 +521,156 @@ private enum VaporMenuTypography {
     }
 }
 
+// MARK: - Hover Cards
+
+/// A weak reference to the platform view behind a SwiftUI view.
+public final class VaporViewHandle {
+    #if os(macOS)
+    public weak var view: NSView?
+    #else
+    public weak var view: UIView?
+    #endif
+    public init() {}
+}
+
+#if os(macOS)
+struct VaporViewHandleReader: NSViewRepresentable {
+    let handle: VaporViewHandle
+    func makeNSView(context: Context) -> NSView {
+        let view = PassthroughView()
+        handle.view = view
+        return view
+    }
+    func updateNSView(_ nsView: NSView, context: Context) { handle.view = nsView }
+
+    private final class PassthroughView: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+}
+#else
+struct VaporViewHandleReader: UIViewRepresentable {
+    let handle: VaporViewHandle
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        handle.view = view
+        return view
+    }
+    func updateUIView(_ uiView: UIView, context: Context) { handle.view = uiView }
+}
+#endif
+
+private struct VaporHoverAnchorKey: PreferenceKey {
+    static let defaultValue: CGRect = .zero
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        let next = nextValue()
+        if next != .zero {
+            value = next
+        }
+    }
+}
+
+public extension View {
+    /// Shows `card` next to this view while `isPresented`, on the coordinator's root overlay
+    /// layer. Use this for every tooltip-like card instead of an `.overlay`, which a scroll
+    /// view clips and a later sibling covers.
+    func vaporHoverCard<Card: View>(
+        id: String,
+        coordinator: VaporOverlayCoordinator,
+        isPresented: Bool,
+        prefersAbove: Bool = false,
+        @ViewBuilder card: @escaping () -> Card
+    ) -> some View {
+        modifier(VaporHoverCardModifier(
+            id: id, coordinator: coordinator, isPresented: isPresented,
+            prefersAbove: prefersAbove, card: card
+        ))
+    }
+}
+
+private struct VaporHoverCardModifier<Card: View>: ViewModifier {
+    let id: String
+    let coordinator: VaporOverlayCoordinator
+    let isPresented: Bool
+    let prefersAbove: Bool
+    let card: () -> Card
+
+    @State private var anchorRect: CGRect = .zero
+    @State private var handle = VaporViewHandle()
+
+    func body(content: Content) -> some View {
+        content
+            .background(
+                GeometryReader { geo in
+                    Color.clear.preference(key: VaporHoverAnchorKey.self, value: geo.frame(in: .named("vaporPanel")))
+                }
+            )
+            .background(VaporViewHandleReader(handle: handle))
+            .onPreferenceChange(VaporHoverAnchorKey.self) { rect in
+                guard rect != .zero, rect != anchorRect else { return }
+                anchorRect = rect
+                if isPresented { present() }
+            }
+            .onChange(of: isPresented) { _, shown in
+                if shown { present() } else { coordinator.hideHoverCard(id: id) }
+            }
+            .onAppear { if isPresented { present() } }
+            .onDisappear { coordinator.hideHoverCard(id: id) }
+    }
+
+    private func present() {
+        let anchor = measuredAnchor() ?? anchorRect
+        guard anchor != .zero else { return }
+        coordinator.showHoverCard(id: id, anchorRect: anchor, prefersAbove: prefersAbove, content: AnyView(card()))
+    }
+
+    /// The anchor measured against the overlay host's own view at the moment the card
+    /// opens. Content inside `VaporSmoothScrollView` lives in a separate hosting view, where
+    /// SwiftUI coordinate spaces neither reach the panel root nor follow scrolling.
+    private func measuredAnchor() -> CGRect? {
+        guard let view = handle.view, let host = coordinator.hostHandle.view,
+              view.window != nil, view.window === host.window
+        else { return nil }
+        #if os(macOS)
+        let rect = view.convert(view.bounds, to: host)
+        let y = host.isFlipped ? rect.minY : host.bounds.height - rect.maxY
+        return CGRect(x: rect.minX, y: y, width: rect.width, height: rect.height)
+        #else
+        return view.convert(view.bounds, to: host)
+        #endif
+    }
+}
+
+/// Places one card beside its anchor: on the preferred side when it fits, otherwise the
+/// other, and always inside the container.
+private struct VaporAnchoredCardLayout: Layout {
+    let anchor: CGRect
+    let prefersAbove: Bool
+    var gap: CGFloat = 4
+    var inset: CGFloat = 8
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let card = subviews.first else { return }
+        let size = card.sizeThatFits(.unspecified)
+        let fitsAbove = anchor.minY - inset >= size.height + gap
+        let fitsBelow = bounds.height - anchor.maxY - inset >= size.height + gap
+        let above = prefersAbove ? (fitsAbove || !fitsBelow) : (!fitsBelow && fitsAbove)
+        let rawY = above ? anchor.minY - gap - size.height : anchor.maxY + gap
+        let y = min(max(inset, rawY), max(inset, bounds.height - size.height - inset))
+        let rawX = anchor.midX - size.width / 2
+        let x = min(max(inset, rawX), max(inset, bounds.width - size.width - inset))
+        card.place(
+            at: CGPoint(x: bounds.minX + x, y: bounds.minY + y),
+            anchor: .topLeading,
+            proposal: ProposedViewSize(size)
+        )
+    }
+}
+
 // MARK: - Root Floating Overlay Host
 
 public struct VaporMenuOverlayHost: View {
@@ -512,6 +691,23 @@ public struct VaporMenuOverlayHost: View {
     }
 
     public var body: some View {
+        ZStack(alignment: .topLeading) {
+            menuLayer
+            // Above everything, and never while a menu is open: the menu is what the person
+            // is looking at then.
+            if let card = coordinator.hoverCard, coordinator.activeMenu == nil {
+                VaporAnchoredCardLayout(anchor: card.anchorRect, prefersAbove: card.prefersAbove) {
+                    card.content
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
+        }
+        .background(VaporViewHandleReader(handle: coordinator.hostHandle))
+        .animation(.easeOut(duration: 0.08), value: coordinator.hoverCard?.id)
+    }
+
+    private var menuLayer: some View {
         GeometryReader { container in
             if let menu = coordinator.activeMenu {
                 ZStack(alignment: .topLeading) {
