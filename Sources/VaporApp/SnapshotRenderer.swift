@@ -17,6 +17,11 @@ enum SnapshotRenderer {
         try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
 
         let baseNow: UInt64 = 1_765_000_600
+        // Settings and the welcome show permissions; a replay must not read this Mac's.
+        PermissionCenter.shared.freeze([
+            .automation: .granted, .notifications: .notDetermined,
+            .microphone: .denied, .loginItem: .needsApproval,
+        ])
         let specs: [(filename: String, makeView: () -> AnyView)] = [
             ("01-home-accounts-first.png", {
                 let store = makeStore(
@@ -495,8 +500,27 @@ enum SnapshotRenderer {
             writtenPaths.append(url.path)
         }
         #endif
+        writtenPaths.append(contentsOf: try renderOnboarding(to: dirURL, baseNow: baseNow))
         writtenPaths.append(contentsOf: try renderMainWindowChrome(to: dirURL, baseNow: baseNow))
         return writtenPaths
+    }
+
+    /// The welcome window's pages on a new Mac: Rex missing, no harness yet, and one
+    /// permission of each kind of state.
+    private static func renderOnboarding(to dirURL: URL, baseNow: UInt64) throws -> [String] {
+        var paths: [String] = []
+        for page in OnboardingPage.allCases {
+            let store = makeStore(nowSecs: baseNow, page: .pool, tasks: [])
+            store.rexAppURL = nil
+            store.state.accounts = []
+            let model = OnboardingModel()
+            model.page = page
+            let url = dirURL.appendingPathComponent("60-onboarding-\(page.rawValue)-\(page.title.lowercased().replacingOccurrences(of: " ", with: "-")).png")
+            try renderPNG(view: OnboardingView(store: store, model: model, permissions: PermissionCenter.shared, onFinish: {}),
+                          to: url, size: CGSize(width: 640, height: 520))
+            paths.append(url.path)
+        }
+        return paths
     }
 
     /// Draws the real main window, title bar and window buttons included, without ever
