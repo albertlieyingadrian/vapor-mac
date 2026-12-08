@@ -70,19 +70,19 @@ enum MarketingRenderer {
                     items: [
                         VaporMenuItem(
                             id: "signin-reset.claude:work",
-                            title: "Connect Reset Browser",
+                            title: "Connect reset browser",
                             glyph: .key,
                             action: {}
                         ),
                         VaporMenuItem(
                             id: "hold.claude:work",
-                            title: "Pause Routing",
+                            title: "Pause routing",
                             glyph: .pause,
                             action: {}
                         ),
                         VaporMenuItem(
                             id: "remove.claude:work",
-                            title: "Remove Account",
+                            title: "Remove harness",
                             glyph: .trash,
                             isDestructive: true,
                             isDividerBefore: true,

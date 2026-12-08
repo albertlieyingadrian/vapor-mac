@@ -1,7 +1,9 @@
 {
   "names": {
-    "account": 94,
-    "task": 49
+    "account": 16,
+    "task": 8
   },
-  "verified": []
+  "verified": [
+    "naming.session.sense"
+  ]
 }
